@@ -32,6 +32,7 @@ struct Config {
     std::vector<std::string> root_ci_certs;
     std::string db_path = "db/onomondo_eim.db";
     std::string log_level = "notice";
+    std::string webui_path = "webui";
 
     // Load the configuration from a JSON file. Throws std::runtime_error
     // when the file cannot be read or parsed.

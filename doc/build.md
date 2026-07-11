@@ -101,6 +101,7 @@ simplify the creation of protocol traces.
 * `rest_timeout_expired`: Configure timeout until the REST API user must lookup/delete the order via the REST API
 * `root_ci_certs`: Configure root certificates of the eUICC CI (to verify EUM and eUICC certificate)
 * `db_path`: Configure the location of the SQLite database file.
+* `webui_path`: Configure the directory that contains the web UI (`index.html`), served at `/ui` on the REST port.
 * `log_level`: Configure the log level (`debug`, `info`, `notice` or `error`). The default setting is `notice`. For
 lab testing, the log level may be set to `info` for moderate verbosity and `debug` for increased verbosity (includes
 all message contents).

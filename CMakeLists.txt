@@ -18,6 +18,7 @@ add_library(eim_core STATIC
     src/utils.cpp
     src/logger.cpp
     src/tlv.cpp
+    src/asn1_interp.cpp
     src/config.cpp
     src/db.cpp
     src/crypto_utils.cpp

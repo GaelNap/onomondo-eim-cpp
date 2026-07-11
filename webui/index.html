@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<!--
+ Copyright (c) 2025 Onomondo ApS & sysmocom - s.f.m.c. GmbH. All rights reserved.
+ SPDX-License-Identifier: AGPL-3.0-only
+
+ Order management web UI of onomondo-eim. Served by the REST server at /ui.
+ Result interpretation follows the GSMA SGP.32 v1.2 ASN.1 definitions
+ (asn1/sgp.32-1.2-Final_IPAe_configuration.asn), rendered from the JSON tree
+ produced by the /{facility}/interpret/{resourceId} endpoint.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>onomondo-eim &mdash; eUICC orders</title>
+<style>
+  :root {
+    --bg: #f4f6f8; --panel: #ffffff; --border: #d8dee5; --text: #1c2733;
+    --muted: #5c6b7a; --accent: #0b6bcb; --accent-dark: #084e94;
+    --ok: #1a7f37; --warn: #b58105; --err: #b42318; --chip: #eef2f6;
+    --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  header { background: #10222f; color: #fff; padding: 10px 20px; display: flex; align-items: baseline; gap: 14px; }
+  header h1 { font-size: 17px; margin: 0; font-weight: 600; }
+  header .sub { color: #9fb3c3; font-size: 12px; }
+  main { display: grid; grid-template-columns: 430px 1fr; gap: 16px; padding: 16px 20px; align-items: start; }
+  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
+  .panel > h2 { font-size: 14px; margin: 0; padding: 10px 14px; border-bottom: 1px solid var(--border); }
+  .panel .body { padding: 14px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 2px; }
+  input[type=text], select { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: 5px; font-size: 13px; background: #fff; }
+  input.mono { font-family: var(--mono); }
+  .row { display: flex; gap: 10px; }
+  .row > div { flex: 1; }
+  .check { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 13px; }
+  .check label { margin: 0; color: var(--text); }
+  button { border: 1px solid var(--border); background: #fff; color: var(--text); border-radius: 5px; padding: 6px 12px; font-size: 13px; cursor: pointer; }
+  button:hover { background: var(--chip); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover { background: var(--accent-dark); }
+  button.small { padding: 2px 8px; font-size: 12px; }
+  button.danger { color: var(--err); }
+  .tabs { display: flex; gap: 6px; margin-bottom: 10px; }
+  .tabs button { flex: 1; }
+  .tabs button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .op-card { border: 1px solid var(--border); border-radius: 6px; padding: 10px; margin: 8px 0; background: #fbfcfd; }
+  .op-card .op-head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; font-size: 13px; }
+  .addop { display: flex; gap: 8px; margin-top: 10px; }
+  .addop select { flex: 1; }
+  #createMsg { margin-top: 10px; font-size: 13px; min-height: 18px; }
+  #createMsg.ok { color: var(--ok); } #createMsg.err { color: var(--err); }
+  .order { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 10px; background: var(--panel); }
+  .order-head { display: flex; align-items: center; gap: 10px; padding: 9px 12px; cursor: pointer; flex-wrap: wrap; }
+  .order-head:hover { background: #f8fafc; }
+  .badge { font-size: 11px; font-weight: 700; letter-spacing: .3px; border-radius: 10px; padding: 2px 9px; white-space: nowrap; }
+  .badge.new { background: #fff3cd; color: var(--warn); }
+  .badge.work { background: #d7e9ff; color: var(--accent-dark); }
+  .badge.done-ok { background: #d8f3dc; color: var(--ok); }
+  .badge.done-err { background: #fde2e0; color: var(--err); }
+  .chip { background: var(--chip); border-radius: 4px; padding: 1px 7px; font-size: 11.5px; color: var(--muted); }
+  .order-head .rid { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .order-head .eid { font-family: var(--mono); font-size: 12px; }
+  .order-body { border-top: 1px solid var(--border); padding: 12px 14px; display: none; }
+  .order.open .order-body { display: block; }
+  .order-body h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); margin: 12px 0 6px; }
+  .order-body h3:first-child { margin-top: 0; }
+  pre.json, pre.hex { background: #0f1720; color: #d5e3f0; border-radius: 6px; padding: 10px; font-family: var(--mono); font-size: 12px; overflow-x: auto; margin: 0; white-space: pre-wrap; word-break: break-all; }
+  pre.hex { color: #9ecbff; }
+  .tree, .tree ul { list-style: none; margin: 0; padding-left: 18px; }
+  .tree { padding-left: 0; border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; background: #fbfcfd; font-family: var(--mono); font-size: 12.5px; }
+  .tree .fname { color: var(--accent-dark); font-weight: 600; }
+  .tree .ftype { color: var(--muted); }
+  .tree .ftag { color: #8250df; }
+  .tree .fval { color: #0a3069; }
+  .tree .fmean { color: var(--ok); font-weight: 600; }
+  .tree .ferr { color: var(--err); font-weight: 600; }
+  .toolbar { display: flex; align-items: center; gap: 12px; padding: 0 0 12px; }
+  .toolbar .spacer { flex: 1; }
+  .hint { font-size: 12px; color: var(--muted); }
+  .empty { color: var(--muted); text-align: center; padding: 30px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>onomondo-eim</h1>
+  <span class="sub" id="eimInfo">connecting&hellip;</span>
+  <span class="sub" style="margin-left:auto">result interpretation: GSMA SGP.32 v1.2</span>
+</header>
+<main>
+
+  <!-- ==================== create order ==================== -->
+  <div class="panel">
+    <h2>New order</h2>
+    <div class="body">
+      <label for="eid">EID (eidValue, 32 hex digits)</label>
+      <input type="text" id="eid" class="mono" maxlength="32" placeholder="89882119900000000000000000000005">
+
+      <div class="tabs" style="margin-top:12px">
+        <button id="tabPsmo" class="active" onclick="setOrderType('psmo')">PSMO order</button>
+        <button id="tabEco" onclick="setOrderType('eco')">eCO order</button>
+      </div>
+
+      <div id="ops"></div>
+
+      <div class="addop">
+        <select id="opSelect"></select>
+        <button onclick="addOperation()">+ Add operation</button>
+      </div>
+
+      <div style="margin-top:14px; display:flex; gap:10px; align-items:center">
+        <button class="primary" onclick="submitOrder()">Create order</button>
+        <span class="hint">stays <b>pending</b> until the eSIM polls the eIM (GetEimPackageRequest)</span>
+      </div>
+      <div id="createMsg"></div>
+    </div>
+  </div>
+
+  <!-- ==================== orders ==================== -->
+  <div class="panel">
+    <h2>Orders</h2>
+    <div class="body">
+      <div class="toolbar">
+        <span class="hint">status: <span class="badge new">PENDING</span> waiting for eSIM &nbsp;
+          <span class="badge work">IN&nbsp;PROGRESS</span> eSIM is executing &nbsp;
+          <span class="badge done-ok">DONE</span> result received</span>
+        <span class="spacer"></span>
+        <label class="check" style="margin:0"><input type="checkbox" id="autoRefresh" checked> auto refresh</label>
+        <button class="small" onclick="refreshOrders()">Refresh</button>
+      </div>
+      <div id="orders"><div class="empty">no orders yet</div></div>
+    </div>
+  </div>
+</main>
+
+<script>
+"use strict";
+
+/* ------------------------------------------------------------------ *
+ * operation catalogue: form fields per PSMO / eCO operation
+ * ------------------------------------------------------------------ */
+const OPERATIONS = {
+  psmo: {
+    enable: [
+      { key: "iccid", label: "ICCID (hex, as coded in EF.ICCID)", type: "hex", required: true },
+      { key: "rollback", label: "request rollback flag", type: "bool" },
+    ],
+    disable: [
+      { key: "iccid", label: "ICCID (hex)", type: "hex", required: true },
+    ],
+    "delete": [
+      { key: "iccid", label: "ICCID (hex)", type: "hex", required: true },
+    ],
+    listProfileInfo: [
+      { key: "searchCriteriaType", label: "search criteria", type: "select",
+        options: ["(none)", "iccid", "isdpAid", "profileClass"] },
+      { key: "searchCriteriaValue", label: "search criteria value (hex)", type: "hex" },
+      { key: "tagList", label: "tag list (hex, e.g. 5A9F70929591 = iccid/state/name/spn/class)", type: "hex" },
+    ],
+    getRAT: [],
+    configureAutoEnable: [
+      { key: "autoEnableFlag", label: "auto enable flag", type: "bool" },
+      { key: "smdpOid", label: "SM-DP+ OID (dotted, optional)", type: "text" },
+      { key: "smdpAddress", label: "SM-DP+ address (optional)", type: "text" },
+    ],
+  },
+  eco: {
+    addEim: [
+      { key: "eimConfigurationData", label: "EimConfigurationData (hex DER)", type: "hex", required: true, eimcfg: true },
+    ],
+    deleteEim: [
+      { key: "eimId", label: "eimId", type: "text", required: true },
+    ],
+    updateEim: [
+      { key: "eimConfigurationData", label: "EimConfigurationData (hex DER)", type: "hex", required: true, eimcfg: true },
+    ],
+    listEim: [],
+  },
+};
+
+let orderType = "psmo";
+let opCounter = 0;
+let eimConfigurationData = null; // fetched from the info endpoint
+
+function setOrderType(type) {
+  orderType = type;
+  document.getElementById("tabPsmo").classList.toggle("active", type === "psmo");
+  document.getElementById("tabEco").classList.toggle("active", type === "eco");
+  document.getElementById("ops").innerHTML = "";
+  fillOpSelect();
+}
+
+function fillOpSelect() {
+  const select = document.getElementById("opSelect");
+  select.innerHTML = "";
+  for (const name of Object.keys(OPERATIONS[orderType])) {
+    const option = document.createElement("option");
+    option.value = name;
+    option.textContent = name;
+    select.appendChild(option);
+  }
+}
+
+function addOperation() {
+  const op = document.getElementById("opSelect").value;
+  const fields = OPERATIONS[orderType][op];
+  const id = "op" + (opCounter++);
+  const card = document.createElement("div");
+  card.className = "op-card";
+  card.dataset.op = op;
+  card.id = id;
+  let html = '<div class="op-head"><span>' + op +
+             '</span><button class="small danger" onclick="document.getElementById(\'' + id +
+             '\').remove()">remove</button></div>';
+  for (const field of fields) {
+    const fid = id + "_" + field.key;
+    if (field.type === "bool") {
+      html += '<div class="check"><input type="checkbox" id="' + fid + '"><label for="' + fid +
+              '">' + field.label + "</label></div>";
+    } else if (field.type === "select") {
+      html += '<label for="' + fid + '">' + field.label + '</label><select id="' + fid + '">' +
+              field.options.map(o => "<option>" + o + "</option>").join("") + "</select>";
+    } else {
+      html += '<label for="' + fid + '">' + field.label + (field.required ? " *" : "") +
+              '</label><input type="text" id="' + fid + '" class="' +
+              (field.type === "hex" ? "mono" : "") + '">';
+      if (field.eimcfg) {
+        html += '<button class="small" style="margin-top:4px" onclick="useOwnEimConfig(\'' + fid +
+                '\')">use this eIM&#39;s configuration</button>';
+      }
+    }
+  }
+  card.innerHTML = html;
+  document.getElementById("ops").appendChild(card);
+}
+
+async function useOwnEimConfig(fieldId) {
+  if (!eimConfigurationData) {
+    try {
+      const info = await (await fetch("/")).json();
+      eimConfigurationData = info.eimConfigurationData;
+    } catch (e) { /* leave null */ }
+  }
+  if (eimConfigurationData)
+    document.getElementById(fieldId).value = eimConfigurationData;
+}
+
+/* ------------------------------------------------------------------ *
+ * order submission
+ * ------------------------------------------------------------------ */
+function isHex(value) { return /^([0-9A-Fa-f]{2})+$/.test(value); }
+
+function collectOperation(card) {
+  const op = card.dataset.op;
+  const fields = OPERATIONS[orderType][op];
+  const get = key => {
+    const element = document.getElementById(card.id + "_" + key);
+    return element ? (element.type === "checkbox" ? element.checked : element.value.trim()) : null;
+  };
+
+  if (orderType === "psmo") {
+    if (op === "enable") {
+      const iccid = get("iccid");
+      if (!isHex(iccid)) throw "enable: ICCID must be a hex string";
+      return { enable: { iccid: iccid, rollback: get("rollback") } };
+    }
+    if (op === "disable" || op === "delete") {
+      const iccid = get("iccid");
+      if (!isHex(iccid)) throw op + ": ICCID must be a hex string";
+      return { [op]: { iccid: iccid } };
+    }
+    if (op === "listProfileInfo") {
+      const params = {};
+      const criteria = get("searchCriteriaType");
+      const value = get("searchCriteriaValue");
+      if (criteria !== "(none)") {
+        if (!isHex(value)) throw "listProfileInfo: search criteria value must be a hex string";
+        params.searchCriteria = { [criteria]: value };
+      }
+      const tagList = get("tagList");
+      if (tagList) {
+        if (!isHex(tagList)) throw "listProfileInfo: tag list must be a hex string";
+        params.tagList = tagList;
+      }
+      return { listProfileInfo: params };
+    }
+    if (op === "getRAT") return { getRAT: {} };
+    if (op === "configureAutoEnable") {
+      const params = { autoEnableFlag: get("autoEnableFlag") };
+      if (get("smdpOid")) params.smdpOid = get("smdpOid");
+      if (get("smdpAddress")) params.smdpAddress = get("smdpAddress");
+      return { configureAutoEnable: params };
+    }
+  } else {
+    if (op === "addEim" || op === "updateEim") {
+      const cfg = get("eimConfigurationData");
+      if (!isHex(cfg)) throw op + ": EimConfigurationData must be a hex string";
+      return { [op]: { eimConfigurationData: cfg } };
+    }
+    if (op === "deleteEim") {
+      if (!get("eimId")) throw "deleteEim: eimId is required";
+      return { deleteEim: { eimId: get("eimId") } };
+    }
+    if (op === "listEim") return { listEim: {} };
+  }
+  throw "unknown operation " + op;
+}
+
+async function submitOrder() {
+  const message = document.getElementById("createMsg");
+  message.className = "";
+  message.textContent = "";
+  try {
+    const eid = document.getElementById("eid").value.trim();
+    if (!/^[0-9A-Fa-f]{32}$/.test(eid)) throw "EID must be exactly 32 hex digits";
+    const cards = document.querySelectorAll("#ops .op-card");
+    if (cards.length === 0) throw "add at least one operation";
+    const operations = [];
+    for (const card of cards) operations.push(collectOperation(card));
+
+    const body = { eidValue: eid.toUpperCase(), order: { [orderType]: operations } };
+    const response = await fetch("/" + orderType + "/create/", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok && response.status !== 303) throw "server answered HTTP " + response.status;
+    // the create endpoint redirects (303) to the lookup URL of the new resource
+    const match = response.url.match(/\/lookup\/([0-9a-f-]+)/);
+    const resourceId = match ? match[1] : "?";
+    message.className = "ok";
+    message.textContent = "✓ order created, resourceId " + resourceId +
+                          " — pending until the eSIM fetches it";
+    document.getElementById("ops").innerHTML = "";
+    refreshOrders();
+  } catch (error) {
+    message.className = "err";
+    message.textContent = "✗ " + error;
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * order list
+ * ------------------------------------------------------------------ */
+const FACILITIES = ["psmo", "eco", "download", "edr", "euicc"];
+const expanded = new Set();
+
+function statusBadge(order) {
+  if (order.status === "new") return '<span class="badge new">PENDING</span>';
+  if (order.status === "work") return '<span class="badge work">IN&nbsp;PROGRESS</span>';
+  if (order.status === "done") {
+    const outcome = JSON.stringify(order.outcome || []);
+    const failed = /error|Error|stuckOrder|noshowOrder|abortedOrder|badOrder|Mismatch/.test(outcome) &&
+                   !/"ok"/.test(outcome);
+    return '<span class="badge ' + (failed ? "done-err" : "done-ok") + '">DONE</span>';
+  }
+  return '<span class="chip">' + order.status + "</span>";
+}
+
+function escapeHtml(text) {
+  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/* render the interpretation tree produced by /{facility}/interpret/{id} */
+function renderTree(node) {
+  if (node === null || node === undefined) return "";
+  let html = "<li>";
+  if (node.name !== undefined) {
+    html += '<span class="fname">' + escapeHtml(node.name) + "</span>";
+    if (node.type && node.type !== node.name)
+      html += ' <span class="ftype">' + escapeHtml(node.type) + "</span>";
+    if (node.tag) html += ' <span class="ftag">[' + escapeHtml(node.tag) + "]</span>";
+  }
+  if (node.value !== undefined && node.value !== null) {
+    const value = typeof node.value === "string" && node.value.length > 120
+        ? node.value.slice(0, 120) + "…(" + node.value.length / 2 + " bytes)"
+        : node.value;
+    html += ' = <span class="fval">' + escapeHtml(JSON.stringify(value)) + "</span>";
+  } else if (node.value === null) {
+    html += ' = <span class="fval">NULL</span>';
+  }
+  if (node.meaning !== undefined)
+    html += ' <span class="fmean">&mdash; ' + escapeHtml(node.meaning) + "</span>";
+  if (node.error !== undefined)
+    html += ' <span class="ferr">! ' + escapeHtml(node.error) + "</span>";
+  if (Array.isArray(node.children) && node.children.length > 0) {
+    html += "<ul>";
+    for (const child of node.children) html += renderTree(child);
+    html += "</ul>";
+  }
+  return html + "</li>";
+}
+
+function renderOrder(order) {
+  const key = order.facility + "/" + order.resourceId;
+  const open = expanded.has(key);
+  const outcome = order.outcome && order.outcome.length ? order.outcome : null;
+  const date = new Date(parseInt(order.timestamp, 10) * 1000);
+  let body = "";
+  if (open) {
+    body += "<h3>Order (as submitted)</h3><pre class=\"json\">" +
+            escapeHtml(JSON.stringify(order.resource ? order.resource.order : null, null, 2)) + "</pre>";
+    body += "<h3>Outcome (result of order)</h3><pre class=\"json\">" +
+            escapeHtml(outcome ? JSON.stringify(outcome, null, 2) : "(no result yet)") + "</pre>";
+    body += "<h3>Result raw data (last ESipa message from eSIM)</h3>";
+    body += order.rawData
+        ? '<pre class="hex">' + escapeHtml(order.rawData) + "</pre>"
+        : '<pre class="hex">(no raw data recorded yet)</pre>';
+    body += "<h3>Interpretation (SGP.32 v1.2 ASN.1)</h3>";
+    body += order.interpretation
+        ? '<ul class="tree">' + renderTree(order.interpretation) + "</ul>"
+        : '<div class="hint">nothing to interpret yet &mdash; the eSIM has not answered</div>';
+    body += '<div style="margin-top:12px"><button class="small danger" ' +
+            'onclick="deleteOrder(event, \'' + order.facility + "', '" + order.resourceId +
+            '\')">delete order</button></div>';
+  }
+  return '<div class="order' + (open ? " open" : "") + '" data-key="' + key + '">' +
+         '<div class="order-head" onclick="toggleOrder(\'' + key + '\')">' +
+         statusBadge(order) +
+         '<span class="chip">' + order.facility + "</span>" +
+         '<span class="eid">' + (order.resource ? order.resource.eidValue : "") + "</span>" +
+         '<span class="rid">' + order.resourceId + "</span>" +
+         '<span class="chip">' + date.toLocaleString() + "</span>" +
+         "</div><div class=\"order-body\">" + body + "</div></div>";
+}
+
+function toggleOrder(key) {
+  if (expanded.has(key)) expanded.delete(key); else expanded.add(key);
+  refreshOrders();
+}
+
+async function deleteOrder(event, facility, resourceId) {
+  event.stopPropagation();
+  await fetch("/" + facility + "/delete/" + resourceId);
+  expanded.delete(facility + "/" + resourceId);
+  refreshOrders();
+}
+
+async function refreshOrders() {
+  const orders = [];
+  for (const facility of FACILITIES) {
+    let list;
+    try {
+      list = await (await fetch("/" + facility + "/list/")).json();
+    } catch (e) { continue; }
+    for (const resourceId of list.resourceIdList || []) {
+      try {
+        const detail = await (await fetch("/" + facility + "/interpret/" + resourceId)).json();
+        detail.facility = facility;
+        detail.resourceId = resourceId;
+        orders.push(detail);
+      } catch (e) { /* ignore */ }
+    }
+  }
+  orders.sort((a, b) => parseInt(b.timestamp || 0, 10) - parseInt(a.timestamp || 0, 10));
+  const container = document.getElementById("orders");
+  container.innerHTML = orders.length
+      ? orders.map(renderOrder).join("")
+      : '<div class="empty">no orders yet</div>';
+}
+
+async function loadInfo() {
+  try {
+    const info = await (await fetch("/")).json();
+    document.getElementById("eimInfo").textContent =
+        "eimId " + info.eimId + " · v" + info.vsn + " · ESipa " + info.esipaIp + ":" +
+        info.esipaPort;
+    eimConfigurationData = info.eimConfigurationData;
+  } catch (e) {
+    document.getElementById("eimInfo").textContent = "info endpoint unreachable";
+  }
+}
+
+setOrderType("psmo");
+loadInfo();
+refreshOrders();
+setInterval(() => {
+  if (document.getElementById("autoRefresh").checked) refreshOrders();
+}, 3000);
+</script>
+</body>
+</html>

@@ -28,6 +28,12 @@ uses the JSON function bindings (see also GSMA SGP.22, section 6.5).
 The REST API is a custom interface that is used by the eIM operator to manage a fleet of eUICCs. It is implemented
 as a HTTP server and uses JSON formatted requests and responses. (see also section `REST API`)
 
+### Web UI
+
+A browser based UI (served at `http://127.0.0.1:8080/ui` by default) to create PSMO/eCO orders and to inspect their
+results, including a field-by-field interpretation of the raw ESipa result data according to the GSMA SGP.32 v1.2
+ASN.1 definitions. (see also [Web UI](doc/webui.md))
+
 
 Getting Started
 ---------------
@@ -63,5 +69,6 @@ Documentation
 
 * [Build](doc/build.md)
 * [REST API](doc/rest_api.md)
+* [Web UI](doc/webui.md)
 * [Database](doc/database.md)
 * [Examples](doc/examples.md)

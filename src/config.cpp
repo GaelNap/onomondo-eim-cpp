@@ -52,6 +52,7 @@ Config Config::load(const std::string &path)
     }
     cfg.db_path = j.value("db_path", cfg.db_path);
     cfg.log_level = j.value("log_level", cfg.log_level);
+    cfg.webui_path = j.value("webui_path", cfg.webui_path);
     return cfg;
 }
 

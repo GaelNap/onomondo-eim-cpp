@@ -122,6 +122,66 @@ static void test_psmo_end_to_end(int esipa_port, int rest_port)
     status = Json::parse(looked_up->body);
     CHECK_EQ(status["status"], "work");
 
+    // the eSIM executes the package and reports the result
+    // (provideEimPackageResult with an euiccPackageResultSigned; the
+    // counterValue and eimTransactionId are taken from the received
+    // package; the signature is not checked for consumer eUICCs)
+    Tlv counter_value = package_signed.get(tag::CTX_1);
+    Tlv package_transaction_id = package_signed.get(tag::CTX_2);
+    Tlv euicc_result = Tlv::make(tag::SEQUENCE,
+                                 std::vector<Tlv>{Tlv::make_integer(tag::CTX_3, 0)}); // enable ok
+    Tlv result_data = Tlv::make(tag::SEQUENCE,
+                                std::vector<Tlv>{
+                                    Tlv::make_string(tag::CTX_0, config().eim_id),
+                                    counter_value,
+                                    package_transaction_id,
+                                    Tlv::make_integer(tag::CTX_3, 1),
+                                    euicc_result,
+                                });
+    Tlv result_signed = Tlv::make(tag::CTX_C0,
+                                  std::vector<Tlv>{
+                                      result_data,
+                                      Tlv::make(tag::APP_SIGNATURE, hex_to_binary("00")),
+                                  });
+    Tlv provide_result = Tlv::make(
+        tag::ProvideEimPackageResult,
+        std::vector<Tlv>{Tlv::make(tag::EuiccPackageResult, std::vector<Tlv>{result_signed})});
+    Bytes provide_bytes = provide_result.encode();
+    httplib::Result provided = esipa_client.Post(
+        "/gsma/rsp2/asn1", headers, std::string(provide_bytes.begin(), provide_bytes.end()),
+        "application/x-gsma-rsp-asn1");
+    CHECK(provided && provided->status == 200);
+    if (provided) {
+        // ProvideEimPackageResultResponse: empty 'BF50' SEQUENCE
+        Bytes response_bytes(provided->body.begin(), provided->body.end());
+        CHECK_EQ(binary_to_hex(response_bytes), "BF5000");
+    }
+
+    // the order is done and carries the result as outcome
+    looked_up = rest_client.Get(location);
+    status = Json::parse(looked_up->body);
+    CHECK_EQ(status["status"], "done");
+    CHECK_EQ(status["outcome"].dump(), R"([{"enableResult":"ok"}])");
+
+    // the interpret endpoint returns the raw result data with its SGP.32
+    // v1.2 interpretation
+    httplib::Result interpreted = rest_client.Get("/psmo/interpret/" + resource_id);
+    CHECK(interpreted && interpreted->status == 200);
+    Json interpretation = Json::parse(interpreted->body);
+    CHECK_EQ(interpretation["status"], "done");
+    CHECK_EQ(interpretation["rawData"], binary_to_hex(provide_bytes));
+    CHECK_EQ(interpretation["interpretation"]["name"], "provideEimPackageResult");
+    std::string tree = interpretation["interpretation"].dump();
+    CHECK(tree.find("euiccPackageResultSigned") != std::string::npos);
+    CHECK(tree.find("\"enableResult\"") != std::string::npos);
+    CHECK(tree.find("\"meaning\":\"ok\"") != std::string::npos);
+
+    // the web UI is served
+    httplib::Result ui = rest_client.Get("/ui");
+    CHECK(ui && ui->status == 200);
+    if (ui)
+        CHECK(ui->body.find("onomondo-eim") != std::string::npos);
+
     // an unsupported ESipa request is answered with 400
     Tlv bogus = Tlv::make(0xBF7F, std::vector<Tlv>{});
     Bytes bogus_bytes = bogus.encode();
@@ -132,7 +192,7 @@ static void test_psmo_end_to_end(int esipa_port, int rest_port)
     if (unsupported)
         CHECK_EQ(unsupported->body, "Unsupported Request");
 
-    // ...which also aborted the order (same client connection)
+    // ...and the completed order is unaffected by it
     looked_up = rest_client.Get(location);
     status = Json::parse(looked_up->body);
     CHECK_EQ(status["status"], "done");

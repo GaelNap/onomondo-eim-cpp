@@ -3,7 +3,8 @@ Description=onomondo-eim
 
 [Service]
 Type=simple
-ExecStart=/path/to/my/onomondo_eim/_rel/onomondo_eim_release/bin/onomondo_eim_release foreground
+WorkingDirectory=/path/to/my/onomondo_eim
+ExecStart=/path/to/my/onomondo_eim/build/onomondo_eim config/eim.json
 
 [Install]
 WantedBy=multi-user.target

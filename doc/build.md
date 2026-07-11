@@ -1,178 +1,56 @@
 ### Building and Running
 
-The build process is managed using `rebar3`. There are several commands that
-will build the application for various cases:
+onomondo-eim is written in C++17 and built with CMake.
+
+#### Build dependencies
+
+* a C++17 compiler (gcc or clang)
+* cmake (>= 3.16)
+* OpenSSL development headers (libssl-dev)
+* SQLite3 development headers (libsqlite3-dev)
+
+On a Debian/Ubuntu system the dependencies can be installed with:
 
 ```
-$ rebar3 shell
+$ apt-get install build-essential cmake libssl-dev libsqlite3-dev
 ```
 
-For development will build source and dependencies, start the servers, and drop
-into a live repl shell.
+Two further dependencies are vendored in the `third_party/` directory and do
+not have to be installed:
+
+* [cpp-httplib](https://github.com/yhirose/cpp-httplib) (HTTP/HTTPS server and client)
+* [nlohmann/json](https://github.com/nlohmann/json) (JSON)
+
+#### Building
 
 ```
-$ rebar3 compile
+$ cmake -S . -B build
+$ cmake --build build -j$(nproc)
 ```
 
-Will compile output into a target `_build` directory subfolder.
+This produces the `build/onomondo_eim` executable.
+
+#### Running
 
 ```
-$ rebar3 release
+$ ./build/onomondo_eim [CONFIG_FILE]
 ```
 
-Will compile, link, and package a fully self contained artifact folder that is
-suitable for deployment.
-
-All commands can be preceded by a profile specification like so:
+When no configuration file is given, `config/eim.json` is used. For local
+development without TLS, use the dev configuration:
 
 ```
-$ rebar3 as [PROFILE_NAME] [CMD]
+$ ./build/onomondo_eim config/eim.dev.json
 ```
 
-Profiles are arbitrary (except for `default` and `test`) and are defined in
-[`rebar.config`](../rebar.config)
-
-So, for example:
+A typical output after startup:
 
 ```
-$ rebar3 as dev shell
+2026-02-27 11:06:29 [NOTICE] eIM! version:0.0.2
+2026-02-27 11:06:29 [NOTICE]     sqlite database opened (db/onomondo_eim.db)
+2026-02-27 11:06:29 [NOTICE] Starting ESipa HTTPs server at 127.0.0.1:8000... certificate: config/sample_ssl_cert.crt key: config/sample_ssl_cert.key
+2026-02-27 11:06:29 [NOTICE] Starting REST HTTP server at 127.0.0.1:8080...
 ```
-
-Will build using the `dev` profile, which is defined to use the
-[`config/sys.dev.config`](../config/sys.dev.config), which disables TLS for
-local development.
-
-As part of this process, rebar3 will precompile `asn1/*.asn1` files into
-`asn1_gen/*.[asn1db|erl]` outputs. This is a build artifact that is used by the
-erlang compiler proper to link into the main application. In point of fact
-erlang's first class asn1 support is a driving factor for its use here.
-
-Usually build artifacts land in `_build`, but it simplifies the erlang
-compiler/linker step to have this output in tree. It is gitignored and should
-not be modified directly.
-
-Some additional commands:
-
-```
-rebar3 clean
-
-```
-
-Removes artifacts in the _build directory for the specified profile or default.
-For a "full clean": `rm -rf _build asn1_gen`
-
-```
-rebar3 ct
-```
-
-Builds and runs [Common Test](https://www.erlang.org/doc/apps/common_test/basics_chapter.html)
-
-The overall process may take a while since erlang.mk will also take care of
-downloading and compiling further erlang related dependencies. The build
-process can also be started with `make run`. This will start the application
-immediately after finishing the compilation.
-
-A typical output after the first startup
-
-```
-$ rebar3 as dev shell
-===> Verifying dependencies...
-===> Analyzing applications...
-===> Compiling unicode_util_compat
-===> Compiling mimerl
-===> Compiling quickrand
-===> Compiling ssl_verify_fun
-===> Compiling parse_trans
-===> Compiling metrics
-===> Compiling idna
-===> Compiling certifi
-===> Compiling hackney
-===> Compiling ranch
-===> Compiling jiffy
-===> Compiling uuid
-===> Compiling cowlib
-===> Compiling cowboy
-===> Compiling c_src/decoder.c
-===> Compiling c_src/encoder.c
-===> Compiling c_src/jiffy.c
-===> Compiling c_src/termstack.c
-===> Compiling c_src/utf8.c
-===> Compiling c_src/util.c
-===> Compiling c_src/doubles.cc
-===> Compiling c_src/objects.cc
-===> Compiling c_src/double-conversion/bignum-dtoa.cc
-===> Compiling c_src/double-conversion/bignum.cc
-===> Compiling c_src/double-conversion/cached-powers.cc
-===> Compiling c_src/double-conversion/diy-fp.cc
-===> Compiling c_src/double-conversion/double-conversion.cc
-===> Compiling c_src/double-conversion/fast-dtoa.cc
-===> Compiling c_src/double-conversion/fixed-dtoa.cc
-===> Compiling c_src/double-conversion/strtod.cc
-===> Linking eim/_build/default/lib/jiffy/priv/jiffy.so
-===> Generating parser for: "eim/asn1/DERSignature.asn1"
-===> Generating parser for: "eim/asn1/PEDefinitions.asn1"
-===> Generating parser for: "eim/asn1/PKIX1Explicit88.asn1"
-===> Generating parser for: "eim/asn1/PKIX1Implicit88.asn1"
-===> Generating parser for: "eim/asn1/RSPDefinitions.asn1"
-===> Generating parser for: "eim/asn1/SGP32Definitions.asn1"
-===> Analyzing applications...
-===> Compiling eim
-Erlang/OTP 28 [erts-16.2] [source] [64-bit] [smp:11:11] [ds:11:11:10] [async-threads:1] [jit]
-
-Eshell V16.2 (press Ctrl+G to abort, type help(). for help)
-=NOTICE REPORT==== 27-Feb-2026::11:06:29.299400 ===
-eIM! version:0.0.1
-
-=INFO REPORT==== 27-Feb-2026::11:06:29.304942 ===
-    application: mnesia
-    exited: stopped
-    type: temporary
-
-=NOTICE REPORT==== 27-Feb-2026::11:06:29.314147 ===
-    mnesia database schema created
-
-=NOTICE REPORT==== 27-Feb-2026::11:06:29.332451 ===
-    mnesia started
-
-=NOTICE REPORT==== 27-Feb-2026::11:06:29.339866 ===
-    rest table created
-
-=NOTICE REPORT==== 27-Feb-2026::11:06:29.340919 ===
-    work table created
-
-=NOTICE REPORT==== 27-Feb-2026::11:06:29.341927 ===
-    euicc table created
-
-=NOTICE REPORT==== 27-Feb-2026::11:06:29.342849 ===
-Starting ESipa HTTP server at {127,0,0,1}:8000...
-
-=NOTICE REPORT==== 27-Feb-2026::11:06:29.359201 ===
-Starting REST HTTP server at {127,0,0,1}:8080...
-
-===> Booted sasl
-===> Booted mnesia
-===> Booted cowlib
-===> Booted ranch
-===> Booted cowboy
-===> Booted unicode_util_compat
-===> Booted idna
-===> Booted mimerl
-===> Booted certifi
-===> Booted syntax_tools
-===> Booted parse_trans
-===> Booted ssl_verify_fun
-===> Booted metrics
-===> Booted hackney
-===> Booted xmerl
-===> Booted jiffy
-===> Booted quickrand
-===> Booted uuid
-===> Booted onomondo_eim
-===> Booted runtime_tools
-1>
-```
-
-Note that here the shell is open after boot.
 
 (To run onomondo-eim under the control of `systemd`, the example service file
 /contrib/onomondo-eim.service may be used)
@@ -184,24 +62,32 @@ the address line of a web-browser. The result should be the string "eIM
 working!". The REST interface can be probed with the same method (see section
 `eIM Information`).
 
+#### ASN.1 definitions
+
+The ASN.1 modules in `asn1/` (GSMA SGP.22, SGP.32 and PKIX) are kept as the
+authoritative reference for the protocol messages. Unlike the earlier Erlang
+implementation, the C++ implementation does not compile them into code:
+the eIM operates directly on the BER/DER TLV structures (see `src/tlv.hpp`),
+and the tag constants derived from these modules are collected in
+`src/esipa_tags.hpp`.
+
 Configuration
 -------------
 
-The user relevant configuration files can be found in the `./config` directory.
-In the default configuration onomondo-eim will start with all services bound to
-local host. The most relevant configuration file is `sys.config`, which sets
-the application parameters. The file `vm.args` sets erlang VM parameters. In
-most cases, those parameters do not have to be modified.
+The user relevant configuration files can be found in the `./config`
+directory. In the default configuration onomondo-eim will start with all
+services bound to local host. The configuration is a single JSON file; the
+default is `config/eim.json`.
 
-### sys.config
+### Configuration parameters
 
-* `esipa_ip`: Configure on which network interface where the ESipa interface should listen.
+* `esipa_ip`: Configure on which network interface the ESipa interface should listen.
 * `esipa_port`: Configure the port number where the ESipa interface should listen.
 * `esipa_ssl_disable`: Set this to true to use HTTP instead of HTTPs. This is a debug feature intended for lab setups to
 simplify the creation of protocol traces.
 * `esipa_ssl_cert`: Configure the location of the SSL certificate.
 * `esipa_ssl_key`: Configure the location of the SSL private key.
-* `rest_ip`: Configure on which network interface where the REST API interface should listen.
+* `rest_ip`: Configure on which network interface the REST API interface should listen.
 * `rest_port`: Configure the port number where the REST API interface should listen.
 * `eim_id`: Configure the `eimId` of the eIM instance.
 * `es9p_ssl_disable`: Set this to true to use HTTP instead of HTTPs. This is a debug feature intended for lab setups to
@@ -214,6 +100,10 @@ simplify the creation of protocol traces.
 * `rest_timeout_noshow`: Configure timeout until an order/procedure must start.
 * `rest_timeout_expired`: Configure timeout until the REST API user must lookup/delete the order via the REST API
 * `root_ci_certs`: Configure root certificates of the eUICC CI (to verify EUM and eUICC certificate)
+* `db_path`: Configure the location of the SQLite database file.
+* `log_level`: Configure the log level (`debug`, `info`, `notice` or `error`). The default setting is `notice`. For
+lab testing, the log level may be set to `info` for moderate verbosity and `debug` for increased verbosity (includes
+all message contents).
 
 #### Timeout Behavior
 
@@ -254,11 +144,3 @@ each eUICC via the REST API once, if it differs from the default set with the co
 
 For larger installations, where both flavours of eUICCs are used, it is recommended to run two dedicated eIM
 instances, one for each eUICC flavor.
-
-### vm.args
-
-* See also: https://www.erlang.org/doc/man/erl.html
-* mnesia dir: configure the location of the mnesia database. The default setting will store the database in
-  `./_rel/onomondo_eim_release/db`.
-* kernel logger_level: configure the log level. The default setting will be `notice`. For lab testing, the log level
-  may be set to `info` for moderate verbosity and `debug` for increased verbosity (includes all message contents).

@@ -480,7 +480,7 @@
         }
       },
       "debuginfo": {
-        "description": "Erlang ETS encoded debug information string, for debugging/diagnosis only",
+        "description": "hex encoded debug information string, for debugging/diagnosis only",
         "type": "string",
         "pattern": "^[0-9,A-F]{2,32}$"
       },

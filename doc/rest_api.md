@@ -84,7 +84,8 @@ memorize it.
 API user of the `order` results. The `outcome` is modeled as a list since an outcome may contain more then one result.
 This is in particular true for eUICC packages with more than one PSMO or eCO. The `outcome` is also used to convey
 error codes back to the REST API user in case there were problems during the execution of the `order`.
-* `debuginfo`: The `debuginfo` contains the last ESipa message that was received from the IPAd in erlang ETF format.
+* `debuginfo`: The `debuginfo` is a hex encoded debug string; it usually contains the last ESipa message that was
+received from the IPAd (as hex of the DER encoded message) or an error description.
 During normal operation the field has no relevance. Its only purpose is to provide debug information to a software
 engineer. It should also be noted that the structure of the contents of this field may changed without further
 notice.

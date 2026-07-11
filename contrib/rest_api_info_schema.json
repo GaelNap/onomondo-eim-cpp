@@ -9,7 +9,7 @@
       "type": "string"
     },
     "node": {
-      "description": "erlang node name of the onomondo-eim instance",
+      "description": "node name of the onomondo-eim instance",
       "type": "string"
     },
     "version": {

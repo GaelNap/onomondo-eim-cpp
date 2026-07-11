@@ -1,0 +1,195 @@
+// Copyright (c) 2025 Onomondo ApS & sysmocom - s.f.m.c. GmbH. All rights reserved.
+//
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#include "test_common.hpp"
+
+#include "config.hpp"
+#include "db.hpp"
+#include "esipa_tags.hpp"
+#include "rest_utils.hpp"
+
+using namespace eim;
+using Json = nlohmann::json;
+
+static const char *EID_HEX = "89882119900000000000000000000005";
+
+static void test_psmo_order()
+{
+    Json order = Json::parse(R"({"psmo": [
+        {"enable": {"iccid": "989444999999990920F3", "rollback": false}},
+        {"disable": {"iccid": "989444999999990920F3"}},
+        {"delete": {"iccid": "989444999999990920F3"}},
+        {"listProfileInfo": {"searchCriteria": {"iccid": "989444999999990920F3"},
+                             "tagList": "5A9F70"}},
+        {"getRAT": {}},
+        {"configureAutoEnable": {"autoEnableFlag": true, "smdpAddress": "smdp.example.com"}}
+    ]})");
+    Bytes eid = hex_to_binary(EID_HEX);
+    Bytes transaction_id = hex_to_binary("00112233445566778899AABBCCDDEEFF");
+    std::optional<Tlv> package = rest_utils::psmo_order_to_euiccPackageSigned(order, eid,
+                                                                              transaction_id);
+    CHECK(package.has_value());
+    CHECK_EQ(package->tag, tag::SEQUENCE);
+    // eimId [0]
+    CHECK_EQ(package->get(tag::CTX_0).as_string(), config().eim_id);
+    // eidValue '5A'
+    CHECK_EQ(binary_to_hex(package->get(tag::APP_ICCID).value), EID_HEX);
+    // counterValue [1] was ticked from the configured start value
+    CHECK(package->get(tag::CTX_1).as_integer() > config().counter_value);
+    // transactionId [2]
+    CHECK_EQ(binary_to_hex(package->get(tag::CTX_2).value), "00112233445566778899AABBCCDDEEFF");
+    // euiccPackage: psmoList [A0] with 6 entries
+    Tlv psmo_list = package->get(tag::CTX_C0);
+    std::vector<Tlv> psmos = psmo_list.children();
+    CHECK_EQ(psmos.size(), static_cast<size_t>(6));
+    // enable [3] without rollback: only the iccid child
+    CHECK_EQ(binary_to_hex(psmos[0].encode()), "A30C5A0A989444999999990920F3");
+    CHECK_EQ(psmos[1].tag, tag::CTX_C4);
+    CHECK_EQ(psmos[2].tag, tag::CTX_C5);
+    // listProfileInfo [45]: searchCriteria [0] with iccid alternative + tagList '5C'
+    CHECK_EQ(binary_to_hex(psmos[3].encode()), "BF2D13A00C5A0A989444999999990920F35C035A9F70");
+    // getRAT [6]: empty
+    CHECK_EQ(binary_to_hex(psmos[4].encode()), "A600");
+    // configureAutoEnable [7]: autoEnableFlag [0] NULL + smdpAddress [2]
+    CHECK_EQ(binary_to_hex(psmos[5].encode()),
+             "A71480008210736D64702E6578616D706C652E636F6D");
+
+    // enable with rollback carries the rollbackFlag NULL
+    Json rollback_order = Json::parse(
+        R"({"psmo": [{"enable": {"iccid": "989444999999990920F3", "rollback": true}}]})");
+    package = rest_utils::psmo_order_to_euiccPackageSigned(rollback_order, eid, transaction_id);
+    CHECK(package.has_value());
+    Tlv enable = package->get(tag::CTX_C0).children().at(0);
+    CHECK_EQ(binary_to_hex(enable.encode()), "A30E5A0A989444999999990920F30500");
+
+    // malformed orders are rejected
+    CHECK(!rest_utils::psmo_order_to_euiccPackageSigned(Json::parse(R"({"psmo": [{"bad": {}}]})"),
+                                                        eid, transaction_id)
+               .has_value());
+    CHECK(!rest_utils::psmo_order_to_euiccPackageSigned(
+               Json::parse(R"({"psmo": [{"enable": {"iccid": "9894"}}]})"), eid, transaction_id)
+               .has_value());
+    CHECK(!rest_utils::psmo_order_to_euiccPackageSigned(Json::parse(R"({"eco": []})"), eid,
+                                                        transaction_id)
+               .has_value());
+}
+
+static void test_eco_order()
+{
+    Bytes eid = hex_to_binary(EID_HEX);
+    Bytes transaction_id = hex_to_binary("A0A1A2A3");
+    // A minimal EimConfigurationData: SEQUENCE { eimId [0] "eIM" }
+    Json order = Json::parse(R"({"eco": [
+        {"addEim": {"eimConfigurationData": "3005800365494D"}},
+        {"deleteEim": {"eimId": "otherEim"}},
+        {"updateEim": {"eimConfigurationData": "3005800365494D"}},
+        {"listEim": {}}
+    ]})");
+    std::optional<Tlv> package = rest_utils::eco_order_to_euiccPackageSigned(order, eid,
+                                                                             transaction_id);
+    CHECK(package.has_value());
+    Tlv eco_list = package->get(tag::CTX_C1);
+    std::vector<Tlv> ecos = eco_list.children();
+    CHECK_EQ(ecos.size(), static_cast<size_t>(4));
+    // addEim [8]: the EimConfigurationData SEQUENCE implicitly re-tagged
+    CHECK_EQ(binary_to_hex(ecos[0].encode()), "A805800365494D");
+    CHECK_EQ(binary_to_hex(ecos[1].encode()), "A90A80086F7468657245696D");
+    CHECK_EQ(binary_to_hex(ecos[2].encode()), "AA05800365494D");
+    CHECK_EQ(binary_to_hex(ecos[3].encode()), "AB00");
+}
+
+static void test_edr_order()
+{
+    Json order = Json::parse(R"({"edr": {"tagList": "BF20BF22"}})");
+    std::optional<Tlv> request = rest_utils::edr_order_to_ipaEuiccDataRequest(order);
+    CHECK(request.has_value());
+    CHECK_EQ(binary_to_hex(request->encode()), "BF52065C04BF20BF22");
+    CHECK(!rest_utils::edr_order_to_ipaEuiccDataRequest(Json::parse(R"({"edr": {}})")).has_value());
+}
+
+static void test_outcomes()
+{
+    // EuiccPackageResultDataSigned ::= SEQUENCE { eimId [0], counterValue
+    // [1], transactionId [2], seqNumber [3], euiccResult SEQUENCE OF ... }
+    // with euiccResult = [ enableResult ok, deleteEimResult eimNotFound,
+    // processingTerminated interruption ]
+    Tlv euicc_result = Tlv::make(tag::SEQUENCE, std::vector<Tlv>{
+                                                    Tlv::make_integer(tag::CTX_3, 0),
+                                                    Tlv::make_integer(tag::CTX_9, 1),
+                                                    Tlv::make_integer(tag::INTEGER, 3),
+                                                });
+    Tlv data_signed = Tlv::make(tag::SEQUENCE, std::vector<Tlv>{
+                                                   Tlv::make_string(tag::CTX_0, "eIM"),
+                                                   Tlv::make_integer(tag::CTX_1, 2),
+                                                   Tlv::make_integer(tag::CTX_3, 1),
+                                                   euicc_result,
+                                               });
+    Json outcome = rest_utils::euiccPackageResultDataSigned_to_outcome(data_signed);
+    CHECK_EQ(outcome.dump(),
+             R"([{"enableResult":"ok"},{"deleteEimResult":"eimNotFound"},{"processingTerminated":"interruption"}])");
+
+    // ProfileInstallationResult with successResult
+    Tlv metadata = Tlv::make(tag::NotificationMetadata,
+                             std::vector<Tlv>{
+                                 Tlv::make_integer(tag::CTX_0, 1),
+                                 Tlv::make(tag::CTX_1, hex_to_binary("0520")),
+                                 Tlv::make_string(tag::UTF8STRING, "smdp.example.com"),
+                                 Tlv::make(tag::APP_ICCID, hex_to_binary("989444999999990920F3")),
+                             });
+    Tlv success = Tlv::make(tag::CTX_C0, std::vector<Tlv>{});
+    Tlv final_result = Tlv::make(tag::CTX_C2, std::vector<Tlv>{success});
+    Tlv result_data = Tlv::make(tag::ProfileInstallationResultData,
+                                std::vector<Tlv>{
+                                    Tlv::make(tag::CTX_0, hex_to_binary("A1A2A3")),
+                                    metadata,
+                                    Tlv::make_oid(tag::OID, "1.2.3.4"),
+                                    final_result,
+                                });
+    Tlv pir = Tlv::make(tag::ProfileInstallationResult,
+                        std::vector<Tlv>{result_data,
+                                         Tlv::make(tag::APP_SIGNATURE, hex_to_binary("00"))});
+    Json pir_outcome = rest_utils::profileInstallationResult_to_outcome(pir);
+    CHECK_EQ(pir_outcome.dump(),
+             R"([{"profileInstallationResult":{"finalResult":"successResult","iccid":"989444999999990920F3"}}])");
+
+    // cancelSession outcomes
+    CHECK_EQ(rest_utils::cancelSessionResponse_to_outcome(true).dump(),
+             R"([{"cancelSessionResult":"ok"}])");
+    CHECK_EQ(rest_utils::cancelSessionResponse_to_outcome(false).dump(),
+             R"([{"cancelSessionResult":"undefinedError"}])");
+
+    // ipaEuiccDataResponse: ipaEuiccData with defaultSmdpAddress and
+    // associationToken
+    Tlv ipa_euicc_data = Tlv::make(tag::CTX_C0,
+                                   std::vector<Tlv>{
+                                       Tlv::make_string(tag::CTX_0, "smdp.example.com"),
+                                       Tlv::make_integer(tag::CTX_4, 7),
+                                   });
+    Json edr_outcome = rest_utils::ipaEuiccDataResponse_to_outcome(ipa_euicc_data);
+    CHECK_EQ(edr_outcome.dump(),
+             R"([{"euiccDataResult":{"edrResult":"ok","euiccData":{"associationToken":7,"defaultSmdpAddress":"smdp.example.com"}}}])");
+
+    Tlv ipa_error = Tlv::make_integer(tag::CTX_1, 1);
+    CHECK_EQ(rest_utils::ipaEuiccDataResponse_to_outcome(ipa_error).dump(),
+             R"([{"euiccDataResult":{"edrResult":"incorrectTagList"}}])");
+}
+
+int main()
+{
+    Config cfg;
+    cfg.db_path = "build/test_rest_utils.db";
+    set_config(cfg);
+    remove(cfg.db_path.c_str());
+    db::init(cfg.db_path);
+    // The counterValue tick in the package generation needs a euicc entry.
+    db::rest_create("psmo", EID_HEX, Json::object());
+
+    test_psmo_order();
+    test_eco_order();
+    test_edr_order();
+    test_outcomes();
+
+    db::shutdown();
+    return test_result("test_rest_utils");
+}

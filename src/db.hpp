@@ -1,0 +1,97 @@
+// Copyright (c) 2025 Onomondo ApS & sysmocom - s.f.m.c. GmbH. All rights reserved.
+//
+// SPDX-License-Identifier: AGPL-3.0-only
+//
+// Database layer (replaces mnesia_db.erl). Uses SQLite for persistence.
+//
+// Three tables are kept:
+//  * rest:  persistent, holds the REST resources (orders) with their status.
+//  * work:  volatile (cleared on startup), holds items that are worked on.
+//  * euicc: persistent, holds eUICC master data (counterValue etc.).
+
+#pragma once
+
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+namespace eim {
+namespace db {
+
+using Json = nlohmann::json;
+
+struct RestRow {
+    std::string resource_id;
+    std::string facility;
+    std::string eid_value;
+    Json order;
+    std::string status; // "new", "work" or "done"
+    long timestamp = 0;
+    Json outcome;
+    std::string debuginfo;
+};
+
+struct WorkItem {
+    std::string pid;
+    std::string resource_id;
+    std::string transaction_id; // hex, empty when unbound
+    std::string eid_value;      // hex
+    std::string facility;       // only filled in by work_fetch
+    Json order;
+    Json state;
+};
+
+// Initialize database schema, clear the (volatile) work table and mark all
+// REST resources that were in status "work" as aborted. Also starts the
+// recurring cleanup/euicc_setparam timers.
+void init(const std::string &db_path);
+
+// Stop the recurring timers (for orderly shutdown/tests).
+void shutdown();
+
+// -- REST functions, to be called by the REST server --
+
+// Create a REST resource (order). Returns the assigned resourceId.
+std::optional<std::string> rest_create(const std::string &facility, const std::string &eid_value,
+                                       const Json &order);
+// Lookup a REST resource. Returns std::nullopt when absent.
+std::optional<RestRow> rest_lookup(const std::string &resource_id, const std::string &facility);
+// Delete a REST resource. Returns true when deleted, false when absent.
+bool rest_delete(const std::string &resource_id, const std::string &facility);
+// List the resource identifiers of currently present REST resources.
+std::vector<std::string> rest_list(const std::string &facility);
+
+// -- work functions, to be called by the eIM code --
+
+// Fetch the next pending order for the given eUICC and start working on it.
+// Returns std::nullopt when there is no pending order.
+std::optional<WorkItem> work_fetch(const std::string &eid_value, const std::string &pid);
+// Bind a work item to a transactionId (bi-directional, see mnesia_db.erl).
+bool work_bind(const std::string &pid, const std::string &transaction_id);
+// Pick up a work item that is in progress. When a transaction_id is given the
+// work item is bound to it first.
+std::optional<WorkItem> work_pickup(const std::string &pid, const std::string &transaction_id);
+// Update the state of a work item.
+bool work_update(const std::string &pid, const Json &state);
+// Finish an order: remove the work item, mark the REST resource "done".
+bool work_finish(const std::string &pid, const Json &outcome, const std::string &debuginfo);
+
+// -- euicc functions --
+
+// Get an incremented counterValue (and persist it).
+std::optional<long> euicc_counter_tick(const std::string &eid_value);
+// Get an eUICC parameter by name (counterValue, consumerEuicc,
+// associationToken, signPubKey, signAlgo).
+std::optional<Json> euicc_param_get(const std::string &eid_value, const std::string &name);
+// Set an eUICC parameter by name.
+bool euicc_param_set(const std::string &eid_value, const std::string &name, const Json &value);
+
+// -- recurring maintenance (also invoked by the internal timer) --
+
+void cleanup();
+void euicc_setparam();
+
+} // namespace db
+} // namespace eim

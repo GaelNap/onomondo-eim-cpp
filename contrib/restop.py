@@ -8,8 +8,6 @@ import sys
 import argparse
 import json
 import requests
-import erlang
-import pprint
 
 DOWNLOAD_DEFAULT='{ "eidValue" : "89882119900000000000000000000005", "order" : {"activationCode" : "1$testsmdpplus1.example.com$OPxLD-UVRuC-jysPI-YkOwT"}}'
 PSMO_DEFAULT='{ "eidValue" : "89882119900000000000000000000005", "order" : [{"psmo" : "enable", "iccid" : "98001032547698103285", "rollback" : false }]}'
@@ -69,10 +67,7 @@ def main(argv):
         if 'debuginfo' in result:
             debuginfo_hexstr=result['debuginfo']
             debuginfo_bytes=h2b(debuginfo_hexstr)
-            debuginfo_term=erlang.binary_to_term(debuginfo_bytes)
-            pp = pprint.PrettyPrinter(depth=4)
-            debuginfo_pretty = pp.pformat(debuginfo_term)
-            print("decoded debuginfo: " + str(debuginfo_pretty), file=sys.stderr)
+            print("decoded debuginfo: " + str(debuginfo_bytes), file=sys.stderr)
     elif args.delete:
         print("delete on: " + str(args.host), file=sys.stderr)
         print(" facility: " + str(args.facility), file=sys.stderr)

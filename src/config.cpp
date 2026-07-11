@@ -1,0 +1,58 @@
+// Copyright (c) 2025 Onomondo ApS & sysmocom - s.f.m.c. GmbH. All rights reserved.
+//
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#include "config.hpp"
+
+#include <stdexcept>
+
+#include <nlohmann/json.hpp>
+
+#include "utils.hpp"
+
+namespace eim {
+
+const char *const EIM_VERSION = "0.0.2";
+
+static Config g_config;
+
+const Config &config()
+{
+    return g_config;
+}
+
+void set_config(const Config &cfg)
+{
+    g_config = cfg;
+}
+
+Config Config::load(const std::string &path)
+{
+    nlohmann::json j = nlohmann::json::parse(read_file(path));
+    Config cfg;
+    cfg.esipa_ip = j.value("esipa_ip", cfg.esipa_ip);
+    cfg.esipa_port = j.value("esipa_port", cfg.esipa_port);
+    cfg.esipa_ssl_disable = j.value("esipa_ssl_disable", cfg.esipa_ssl_disable);
+    cfg.esipa_ssl_cert = j.value("esipa_ssl_cert", cfg.esipa_ssl_cert);
+    cfg.esipa_ssl_key = j.value("esipa_ssl_key", cfg.esipa_ssl_key);
+    cfg.rest_ip = j.value("rest_ip", cfg.rest_ip);
+    cfg.rest_port = j.value("rest_port", cfg.rest_port);
+    cfg.eim_id = j.value("eim_id", cfg.eim_id);
+    cfg.es9p_ssl_disable = j.value("es9p_ssl_disable", cfg.es9p_ssl_disable);
+    cfg.eim_cert = j.value("eim_cert", cfg.eim_cert);
+    cfg.eim_key = j.value("eim_key", cfg.eim_key);
+    cfg.counter_value = j.value("counter_value", cfg.counter_value);
+    cfg.consumer_euicc = j.value("consumer_euicc", cfg.consumer_euicc);
+    cfg.rest_timeout_stuck = j.value("rest_timeout_stuck", cfg.rest_timeout_stuck);
+    cfg.rest_timeout_noshow = j.value("rest_timeout_noshow", cfg.rest_timeout_noshow);
+    cfg.rest_timeout_expired = j.value("rest_timeout_expired", cfg.rest_timeout_expired);
+    if (j.contains("root_ci_certs")) {
+        for (const auto &entry : j["root_ci_certs"])
+            cfg.root_ci_certs.push_back(entry.get<std::string>());
+    }
+    cfg.db_path = j.value("db_path", cfg.db_path);
+    cfg.log_level = j.value("log_level", cfg.log_level);
+    return cfg;
+}
+
+} // namespace eim

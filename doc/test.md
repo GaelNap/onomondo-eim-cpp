@@ -1,40 +1,32 @@
-Currently the unit test setup is limited: a basic harness and a few assertion
-tests, using the [Common
-Test](https://www.erlang.org/doc/apps/common_test/basics_chapter.html)
-framework that ships with Erlang/OTP
+Currently the unit test setup consists of a set of test binaries built with
+the project and executed through `ctest`:
 
+* `test_tlv`: BER/DER TLV codec
+* `test_utils`: hex/base64/uuid helper functions
+* `test_rest_utils`: conversion between REST JSON orders and ASN.1 data objects
+* `test_crypto`: ECDSA signing/verification and eIM configuration data generation
+* `test_eim`: HTTP level tests of the ESipa and REST interfaces, including an
+  end-to-end PSMO flow and a profile download flow against a mock SM-DP+
 
-Run tests using:
+Run the tests using:
 
 ```
-$ rebar3 ct
+$ cmake -S . -B build
+$ cmake --build build -j$(nproc)
+$ ctest --test-dir build --output-on-failure
 ```
 
 Test runs can be limited in scope:
 
 ```
-rebar3 ct --suite onomondo_eim_SUITE --case esipa_minimal_asn1_request
+$ ctest --test-dir build -R test_tlv
 ```
 
-A coverage report can be generated with
+Neither CMake nor ctest support file watching, a cross platform alternative
+is [`watchexec`](https://github.com/watchexec/watchexec)
+
+ex watching source files and rerunning tests:
 
 ```
-$ rebar3 ct --cover
-```
-
-...and then...
-
-```
-$ rebar3 cover
-```
-
-Will generate a nice html view of it.
-
-`rebar3` and/or Common Test does not support file watching, a cross platform
-alternative is [`watchexec`](https://github.com/watchexec/watchexec)
-
-ex watching `.erl` files and rerunning tests:
-
-```
-$ watchexec -e erl rebar3 ct
+$ watchexec -e cpp,hpp "cmake --build build --target all && ctest --test-dir build"
 ```

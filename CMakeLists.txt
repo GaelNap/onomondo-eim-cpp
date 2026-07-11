@@ -1,0 +1,44 @@
+cmake_minimum_required(VERSION 3.16)
+project(onomondo_eim CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+
+add_compile_options(-Wall -Wextra)
+
+find_package(OpenSSL REQUIRED)
+find_package(SQLite3 REQUIRED)
+find_package(Threads REQUIRED)
+
+add_library(eim_core STATIC
+    src/utils.cpp
+    src/logger.cpp
+    src/tlv.cpp
+    src/config.cpp
+    src/db.cpp
+    src/crypto_utils.cpp
+    src/eim_cfg.cpp
+    src/es9p_client.cpp
+    src/rest_utils.cpp
+    src/esipa_handler.cpp
+    src/esipa_server.cpp
+    src/rest_server.cpp
+)
+target_include_directories(eim_core PUBLIC src third_party)
+target_compile_definitions(eim_core PUBLIC CPPHTTPLIB_OPENSSL_SUPPORT)
+target_link_libraries(eim_core PUBLIC
+    OpenSSL::SSL
+    OpenSSL::Crypto
+    SQLite::SQLite3
+    Threads::Threads
+)
+
+add_executable(onomondo_eim src/main.cpp)
+target_link_libraries(onomondo_eim PRIVATE eim_core)
+
+enable_testing()
+add_subdirectory(tests)

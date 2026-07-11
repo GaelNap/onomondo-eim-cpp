@@ -1,5 +1,5 @@
-﻿# Onomondo eIM
-onomondo-eim is an erlang based eIM (Remote provisioning and management of the eUICC in IoT Devices, see also SGP.31)
+# Onomondo eIM
+onomondo-eim is a C++ based eIM (Remote provisioning and management of the eUICC in IoT Devices, see also SGP.31)
 implementation. Besides an ES9+ (SMDP+) and an ESipa (IPAd) interface it also features a REST API that allows an API
 user to perform management tasks on the eUICC (profile download, execution of PSMOs, eCOs and eUICC data requests).
 
@@ -32,28 +32,29 @@ as a HTTP server and uses JSON formatted requests and responses. (see also secti
 Getting Started
 ---------------
 
-### Installing run time dependencies
+### Installing build dependencies
 
-Required to compile and run the onomondo_eim erlang application:
+Required to compile and run the onomondo_eim application:
 
-    * erlang
-    * rebar3
+    * a C++17 compiler (gcc or clang)
+    * cmake (>= 3.16)
+    * OpenSSL (libssl-dev)
+    * SQLite3 (libsqlite3-dev)
 
-A `.tool-versions` file is included for version specification, and can be used
-with: 
+Build and run with:
 
-* [asdf](https://asdf-vm.com/guide/getting-started.html)
-    * [asdf-erlang](https://github.com/asdf-vm/asdf-erlang)
-    * [asdf-rebar](https://github.com/Stratus3D/asdf-rebar)
+```
+  cmake -S . -B build
+  cmake --build build -j$(nproc)
+  ./build/onomondo_eim
+```
 
-Required to compile and run the restop.py tool:
+Required to run the restop.py tool:
 
 * python3
-  * [erlang-py](https://pypi.org/project/erlang-py/)
   * [requests](https://pypi.org/project/requests/)
 
 ```
-  pip3 install erlang-py
   pip3 install requests
 ```
 

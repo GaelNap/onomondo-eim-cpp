@@ -1,0 +1,655 @@
+// Copyright (c) 2025 Onomondo ApS & sysmocom - s.f.m.c. GmbH. All rights reserved.
+//
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#include "db.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <ctime>
+#include <filesystem>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+
+#include <sqlite3.h>
+
+#include "config.hpp"
+#include "logger.hpp"
+#include "utils.hpp"
+
+namespace eim {
+namespace db {
+
+namespace {
+
+sqlite3 *g_db = nullptr;
+std::recursive_mutex g_mutex;
+std::thread g_timer_thread;
+std::atomic<bool> g_timer_running{false};
+std::condition_variable g_timer_cv;
+std::mutex g_timer_mutex;
+
+long now_seconds()
+{
+    return static_cast<long>(std::time(nullptr));
+}
+
+void exec(const std::string &sql)
+{
+    char *errmsg = nullptr;
+    if (sqlite3_exec(g_db, sql.c_str(), nullptr, nullptr, &errmsg) != SQLITE_OK) {
+        std::string msg = errmsg ? errmsg : "unknown sqlite error";
+        sqlite3_free(errmsg);
+        throw std::runtime_error("sqlite: " + msg);
+    }
+}
+
+// Small RAII helper around sqlite3_stmt with positional binds.
+class Stmt {
+public:
+    explicit Stmt(const std::string &sql)
+    {
+        if (sqlite3_prepare_v2(g_db, sql.c_str(), -1, &stmt_, nullptr) != SQLITE_OK)
+            throw std::runtime_error(std::string("sqlite prepare: ") + sqlite3_errmsg(g_db));
+    }
+    ~Stmt()
+    {
+        sqlite3_finalize(stmt_);
+    }
+    Stmt &bind(int idx, const std::string &text)
+    {
+        sqlite3_bind_text(stmt_, idx, text.c_str(), -1, SQLITE_TRANSIENT);
+        return *this;
+    }
+    Stmt &bind(int idx, long value)
+    {
+        sqlite3_bind_int64(stmt_, idx, value);
+        return *this;
+    }
+    bool step()
+    {
+        int rc = sqlite3_step(stmt_);
+        if (rc == SQLITE_ROW)
+            return true;
+        if (rc == SQLITE_DONE)
+            return false;
+        throw std::runtime_error(std::string("sqlite step: ") + sqlite3_errmsg(g_db));
+    }
+    std::string column_text(int idx)
+    {
+        const unsigned char *text = sqlite3_column_text(stmt_, idx);
+        return text ? reinterpret_cast<const char *>(text) : "";
+    }
+    long column_long(int idx)
+    {
+        return static_cast<long>(sqlite3_column_int64(stmt_, idx));
+    }
+
+private:
+    sqlite3_stmt *stmt_ = nullptr;
+};
+
+Json parse_json_or(const std::string &text, const Json &fallback)
+{
+    if (text.empty())
+        return fallback;
+    Json parsed = Json::parse(text, nullptr, false);
+    if (parsed.is_discarded())
+        return fallback;
+    return parsed;
+}
+
+// Set the status of an item in the rest table.
+bool rest_set_status(const std::string &resource_id, const std::string &status,
+                     const Json &outcome, const std::string &debuginfo)
+{
+    Stmt stmt("UPDATE rest SET status=?1, timestamp=?2, outcome=?3, debuginfo=?4 "
+              "WHERE resourceId=?5");
+    stmt.bind(1, status).bind(2, now_seconds()).bind(3, outcome.dump()).bind(4, debuginfo).bind(5, resource_id);
+    stmt.step();
+    return sqlite3_changes(g_db) == 1;
+}
+
+// Create a new eUICC master data entry unless it already exists.
+void euicc_create_if_not_exist(const std::string &eid_value)
+{
+    {
+        Stmt check("SELECT eidValue FROM euicc WHERE eidValue=?1");
+        check.bind(1, eid_value);
+        if (check.step())
+            return;
+    }
+    Stmt stmt("INSERT INTO euicc (eidValue, counterValue, consumerEuicc, associationToken, "
+              "signPubKey, signAlgo) VALUES (?1, ?2, ?3, 1, '', 'prime256v1')");
+    stmt.bind(1, eid_value).bind(2, config().counter_value).bind(3, static_cast<long>(config().consumer_euicc ? 1 : 0));
+    stmt.step();
+    LOG_INFO("eUICC: creating new master data entry, eID=", eid_value);
+}
+
+// There may be corner cases where the order gets stuck because the other
+// entity suddenly stops responding. When it remains stalled for too long we
+// remove the related work item and put an appropriate outcome into the rest
+// table.
+void mark_stuck(long timeout)
+{
+    long now = now_seconds();
+    std::vector<std::string> stuck;
+    {
+        Stmt stmt("SELECT resourceId FROM rest WHERE status='work' AND ?1 - timestamp > ?2");
+        stmt.bind(1, now).bind(2, timeout);
+        while (stmt.step())
+            stuck.push_back(stmt.column_text(0));
+    }
+    for (const std::string &resource_id : stuck) {
+        {
+            Stmt del("DELETE FROM work WHERE resourceId=?1");
+            del.bind(1, resource_id);
+            del.step();
+        }
+        rest_set_status(resource_id, "done", Json::array({Json{{"procedureError", "stuckOrder"}}}), "");
+    }
+}
+
+// Orders that are never picked up by the IPAd/eUICC ("no show") get marked as
+// done with an appropriate outcome after a (long) timeout.
+void mark_noshow(long timeout)
+{
+    long now = now_seconds();
+    std::vector<std::string> noshow;
+    {
+        Stmt stmt("SELECT resourceId FROM rest WHERE status='new' AND ?1 - timestamp > ?2");
+        stmt.bind(1, now).bind(2, timeout);
+        while (stmt.step())
+            noshow.push_back(stmt.column_text(0));
+    }
+    for (const std::string &resource_id : noshow)
+        rest_set_status(resource_id, "done", Json::array({Json{{"procedureError", "noshowOrder"}}}), "");
+}
+
+// Orders that stay in status "done" for too long get deleted silently (the
+// REST API user apparently lost interest).
+void delete_expired(long timeout)
+{
+    long now = now_seconds();
+    Stmt stmt("DELETE FROM rest WHERE status='done' AND ?1 - timestamp > ?2");
+    stmt.bind(1, now).bind(2, timeout);
+    stmt.step();
+}
+
+// Process one "euicc" facility parameter, e.g. {"counterValue": 10}.
+void handle_euicc_param(const std::string &resource_id, const std::string &eid_value,
+                        const Json &param)
+{
+    if (!param.is_object() || param.size() != 1) {
+        rest_set_status(resource_id, "done",
+                        Json::array({Json{{"euiccUpdateResult", "badParamFormat"}}}), "");
+        return;
+    }
+    auto it = param.begin();
+    const std::string name = it.key();
+    const Json &value = it.value();
+    if (euicc_param_set(eid_value, name, value)) {
+        rest_set_status(resource_id, "done", Json::array({Json{{"euiccUpdateResult", "ok"}}}), "");
+    } else {
+        rest_set_status(resource_id, "done", Json::array({Json{{"euiccUpdateResult", "badParam"}}}),
+                        "");
+    }
+}
+
+void timer_loop()
+{
+    std::unique_lock<std::mutex> lock(g_timer_mutex);
+    while (g_timer_running) {
+        // Next cleanup/euicc procedure cycle in 10 secs.
+        g_timer_cv.wait_for(lock, std::chrono::seconds(10), [] { return !g_timer_running.load(); });
+        if (!g_timer_running)
+            break;
+        try {
+            cleanup();
+            euicc_setparam();
+        } catch (const std::exception &e) {
+            LOG_ERROR("Cleanup: database error: ", e.what());
+        }
+    }
+}
+
+} // namespace
+
+void init(const std::string &db_path)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+
+    std::filesystem::path path(db_path);
+    if (path.has_parent_path())
+        std::filesystem::create_directories(path.parent_path());
+
+    if (g_db != nullptr) {
+        sqlite3_close(g_db);
+        g_db = nullptr;
+    }
+    if (sqlite3_open(db_path.c_str(), &g_db) != SQLITE_OK)
+        throw std::runtime_error("cannot open database: " + db_path);
+    LOG_NOTICE("    sqlite database opened (", db_path, ")");
+
+    // The rest table is persistent, so even after a crash it will be possible
+    // to inspect pending orders.
+    exec("CREATE TABLE IF NOT EXISTS rest ("
+         " resourceId TEXT PRIMARY KEY,"
+         " facility TEXT NOT NULL,"
+         " eidValue TEXT NOT NULL,"
+         " orderJson TEXT NOT NULL,"
+         " status TEXT NOT NULL,"
+         " timestamp INTEGER NOT NULL,"
+         " outcome TEXT NOT NULL,"
+         " debuginfo TEXT NOT NULL)");
+
+    // The work table only contains intermediate results. When the eIM is
+    // restarted all work in progress is dropped intentionally, since such
+    // state would have become inconsistent anyway.
+    exec("CREATE TABLE IF NOT EXISTS work ("
+         " pid TEXT PRIMARY KEY,"
+         " resourceId TEXT NOT NULL,"
+         " transactionId TEXT NOT NULL,"
+         " eidValue TEXT NOT NULL,"
+         " orderJson TEXT NOT NULL,"
+         " state TEXT NOT NULL)");
+    exec("DELETE FROM work");
+
+    // The euicc table stores the eUICC master data, such as the eID and the
+    // counterValue that is required for the replay protection.
+    exec("CREATE TABLE IF NOT EXISTS euicc ("
+         " eidValue TEXT PRIMARY KEY,"
+         " counterValue INTEGER NOT NULL,"
+         " consumerEuicc INTEGER NOT NULL,"
+         " associationToken INTEGER NOT NULL,"
+         " signPubKey TEXT NOT NULL,"
+         " signAlgo TEXT NOT NULL)");
+
+    // Mark all items that were in state "work" as "done" with an appropriate
+    // outcome: their processing was interrupted by a crash/restart of the
+    // eIM. The API user is expected to delete the item and (if necessary)
+    // re-submit the order.
+    std::vector<std::string> aborted;
+    {
+        Stmt stmt("SELECT resourceId FROM rest WHERE status='work'");
+        while (stmt.step())
+            aborted.push_back(stmt.column_text(0));
+    }
+    for (const std::string &resource_id : aborted)
+        rest_set_status(resource_id, "done", Json::array({Json{{"procedureError", "abortedOrder"}}}),
+                        "");
+
+    // Start recurring event cycles
+    if (!g_timer_running) {
+        g_timer_running = true;
+        g_timer_thread = std::thread(timer_loop);
+    }
+}
+
+void shutdown()
+{
+    if (g_timer_running) {
+        {
+            std::lock_guard<std::mutex> lock(g_timer_mutex);
+            g_timer_running = false;
+        }
+        g_timer_cv.notify_all();
+        if (g_timer_thread.joinable())
+            g_timer_thread.join();
+    }
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (g_db != nullptr) {
+        sqlite3_close(g_db);
+        g_db = nullptr;
+    }
+}
+
+std::optional<std::string> rest_create(const std::string &facility, const std::string &eid_value,
+                                       const Json &order)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    euicc_create_if_not_exist(eid_value);
+    std::string resource_id = uuid_v4();
+    Stmt stmt("INSERT INTO rest (resourceId, facility, eidValue, orderJson, status, timestamp, "
+              "outcome, debuginfo) VALUES (?1, ?2, ?3, ?4, 'new', ?5, '[]', '')");
+    stmt.bind(1, resource_id).bind(2, facility).bind(3, eid_value).bind(4, order.dump()).bind(5, now_seconds());
+    stmt.step();
+    return resource_id;
+}
+
+std::optional<RestRow> rest_lookup(const std::string &resource_id, const std::string &facility)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Stmt stmt("SELECT status, timestamp, eidValue, orderJson, outcome, debuginfo FROM rest "
+              "WHERE resourceId=?1 AND facility=?2");
+    stmt.bind(1, resource_id).bind(2, facility);
+    if (!stmt.step())
+        return std::nullopt;
+    RestRow row;
+    row.resource_id = resource_id;
+    row.facility = facility;
+    row.status = stmt.column_text(0);
+    row.timestamp = stmt.column_long(1);
+    row.eid_value = stmt.column_text(2);
+    row.order = parse_json_or(stmt.column_text(3), Json());
+    row.outcome = parse_json_or(stmt.column_text(4), Json::array());
+    row.debuginfo = stmt.column_text(5);
+    return row;
+}
+
+bool rest_delete(const std::string &resource_id, const std::string &facility)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    {
+        Stmt check("SELECT resourceId FROM rest WHERE resourceId=?1 AND facility=?2");
+        check.bind(1, resource_id).bind(2, facility);
+        if (!check.step())
+            return false;
+    }
+    {
+        Stmt del("DELETE FROM rest WHERE resourceId=?1");
+        del.bind(1, resource_id);
+        del.step();
+    }
+    // There may be an orphaned work item now, which we must also remove. This
+    // will also kill the order in case it is currently in progress.
+    Stmt delwork("DELETE FROM work WHERE resourceId=?1");
+    delwork.bind(1, resource_id);
+    delwork.step();
+    return true;
+}
+
+std::vector<std::string> rest_list(const std::string &facility)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    std::vector<std::string> out;
+    Stmt stmt("SELECT resourceId FROM rest WHERE facility=?1");
+    stmt.bind(1, facility);
+    while (stmt.step())
+        out.push_back(stmt.column_text(0));
+    return out;
+}
+
+std::optional<WorkItem> work_fetch(const std::string &eid_value, const std::string &pid)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+
+    // One process can only work on one work item at a time. If there is
+    // already a pending work item under the given PID, forcefully finish it.
+    {
+        Stmt check("SELECT pid FROM work WHERE pid=?1");
+        check.bind(1, pid);
+        if (check.step())
+            work_finish(pid, Json::array({Json{{"procedureError", "stuckOrder"}}}), "");
+    }
+
+    // Read the next pending REST resource from the rest table and create a
+    // related work item. (The euicc facility is handled locally by
+    // euicc_setparam and is never dispatched to a remote party.)
+    Stmt stmt("SELECT resourceId, facility, orderJson FROM rest WHERE eidValue=?1 AND "
+              "status='new' AND facility != 'euicc' LIMIT 1");
+    stmt.bind(1, eid_value);
+    if (!stmt.step()) {
+        LOG_INFO("Work: no work item in database, EidValue=", eid_value, ", Pid=", pid);
+        return std::nullopt;
+    }
+    WorkItem item;
+    item.pid = pid;
+    item.resource_id = stmt.column_text(0);
+    item.eid_value = eid_value;
+    item.facility = stmt.column_text(1);
+    item.order = parse_json_or(stmt.column_text(2), Json());
+    item.state = Json();
+
+    Stmt ins("INSERT INTO work (pid, resourceId, transactionId, eidValue, orderJson, state) "
+             "VALUES (?1, ?2, '', ?3, ?4, '')");
+    ins.bind(1, pid).bind(2, item.resource_id).bind(3, eid_value).bind(4, item.order.dump());
+    ins.step();
+    rest_set_status(item.resource_id, "work", Json::array(), "");
+
+    LOG_INFO("Work: fetching new work item, EidValue=", eid_value, ", Pid=", pid,
+             ", Facility=", item.facility, ", Order=", item.order.dump());
+    return item;
+}
+
+bool work_bind(const std::string &pid, const std::string &transaction_id)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+
+    // Normal case: the work item is found by its PID and the (new)
+    // transactionId is stored.
+    {
+        Stmt stmt("UPDATE work SET transactionId=?1 WHERE pid=?2");
+        stmt.bind(1, transaction_id).bind(2, pid);
+        stmt.step();
+        if (sqlite3_changes(g_db) == 1) {
+            LOG_INFO("Work: bound work item to transactionId, Pid=", pid,
+                     ", TransactionId=", transaction_id);
+            return true;
+        }
+    }
+
+    // Corner case: the PID is lost (the connection handling this work item
+    // has died). Find the work item by the transactionId and update its PID.
+    Stmt stmt("UPDATE work SET pid=?1 WHERE transactionId=?2 AND transactionId != ''");
+    stmt.bind(1, pid).bind(2, transaction_id);
+    stmt.step();
+    if (sqlite3_changes(g_db) == 1) {
+        LOG_INFO("Work: bound work item to PID, Pid=", pid, ", TransactionId=", transaction_id);
+        return true;
+    }
+
+    LOG_ERROR("Work: cannot bind work item, transactionId nor PID found, Pid=", pid,
+              ", TransactionId=", transaction_id);
+    return false;
+}
+
+std::optional<WorkItem> work_pickup(const std::string &pid, const std::string &transaction_id)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+
+    if (!transaction_id.empty()) {
+        if (!work_bind(pid, transaction_id))
+            return std::nullopt;
+    }
+
+    Stmt stmt("SELECT resourceId, transactionId, eidValue, orderJson, state FROM work "
+              "WHERE pid=?1");
+    stmt.bind(1, pid);
+    if (!stmt.step()) {
+        LOG_ERROR("Work: no work item found under specified Pid, already finished?, "
+                  "not fetched?, Pid=", pid);
+        return std::nullopt;
+    }
+    WorkItem item;
+    item.pid = pid;
+    item.resource_id = stmt.column_text(0);
+    item.transaction_id = stmt.column_text(1);
+    item.eid_value = stmt.column_text(2);
+    item.order = parse_json_or(stmt.column_text(3), Json());
+    item.state = parse_json_or(stmt.column_text(4), Json());
+    return item;
+}
+
+bool work_update(const std::string &pid, const Json &state)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Stmt stmt("UPDATE work SET state=?1 WHERE pid=?2");
+    stmt.bind(1, state.dump()).bind(2, pid);
+    stmt.step();
+    if (sqlite3_changes(g_db) == 1) {
+        LOG_INFO("Work: updating work item, Pid=", pid, ", State=", state.dump());
+        return true;
+    }
+    LOG_ERROR("Work: cannot update, database error, Pid=", pid);
+    return false;
+}
+
+bool work_finish(const std::string &pid, const Json &outcome, const std::string &debuginfo)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    std::string resource_id;
+    {
+        Stmt stmt("SELECT resourceId FROM work WHERE pid=?1");
+        stmt.bind(1, pid);
+        if (!stmt.step()) {
+            LOG_ERROR("Work: cannot finish work item, database error, Pid=", pid,
+                      ", Outcome=", outcome.dump());
+            return false;
+        }
+        resource_id = stmt.column_text(0);
+    }
+    {
+        Stmt del("DELETE FROM work WHERE pid=?1");
+        del.bind(1, pid);
+        del.step();
+    }
+    bool ok = rest_set_status(resource_id, "done", outcome, debuginfo);
+    if (ok)
+        LOG_INFO("Work: finishing work item, Pid=", pid, ", Outcome=", outcome.dump());
+    return ok;
+}
+
+std::optional<long> euicc_counter_tick(const std::string &eid_value)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    long counter = 0;
+    {
+        Stmt stmt("SELECT counterValue FROM euicc WHERE eidValue=?1");
+        stmt.bind(1, eid_value);
+        if (!stmt.step()) {
+            LOG_ERROR("eUICC: cannot increment counterValue, database error, eID=", eid_value);
+            return std::nullopt;
+        }
+        counter = stmt.column_long(0) + 1;
+    }
+    Stmt upd("UPDATE euicc SET counterValue=?1 WHERE eidValue=?2");
+    upd.bind(1, counter).bind(2, eid_value);
+    upd.step();
+    LOG_INFO("eUICC: incrementing counterValue, eID=", eid_value, ", counter=", counter);
+    return counter;
+}
+
+std::optional<Json> euicc_param_get(const std::string &eid_value, const std::string &name)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Stmt stmt("SELECT counterValue, consumerEuicc, associationToken, signPubKey, signAlgo "
+              "FROM euicc WHERE eidValue=?1");
+    stmt.bind(1, eid_value);
+    if (!stmt.step()) {
+        LOG_ERROR("eUICC: cannot read eUICC parameter, eID=", eid_value, ", name=", name);
+        return std::nullopt;
+    }
+    Json value;
+    if (name == "counterValue")
+        value = stmt.column_long(0);
+    else if (name == "consumerEuicc")
+        value = stmt.column_long(1) != 0;
+    else if (name == "associationToken")
+        value = stmt.column_long(2);
+    else if (name == "signPubKey")
+        value = stmt.column_text(3);
+    else if (name == "signAlgo")
+        value = stmt.column_text(4);
+    else {
+        LOG_ERROR("eUICC: cannot read eUICC parameter, eID=", eid_value, ", name=", name);
+        return std::nullopt;
+    }
+    LOG_INFO("eUICC: reading eUICC parameter, eID=", eid_value, ", name=", name,
+             ", value=", value.dump());
+    return value;
+}
+
+bool euicc_param_set(const std::string &eid_value, const std::string &name, const Json &value)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    std::string sql;
+    if (name == "counterValue")
+        sql = "UPDATE euicc SET counterValue=?1 WHERE eidValue=?2";
+    else if (name == "consumerEuicc")
+        sql = "UPDATE euicc SET consumerEuicc=?1 WHERE eidValue=?2";
+    else if (name == "associationToken")
+        sql = "UPDATE euicc SET associationToken=?1 WHERE eidValue=?2";
+    else if (name == "signPubKey")
+        sql = "UPDATE euicc SET signPubKey=?1 WHERE eidValue=?2";
+    else if (name == "signAlgo")
+        sql = "UPDATE euicc SET signAlgo=?1 WHERE eidValue=?2";
+    else
+        return false;
+
+    try {
+        Stmt stmt(sql);
+        if (name == "counterValue" || name == "associationToken") {
+            if (!value.is_number_integer())
+                return false;
+            stmt.bind(1, value.get<long>());
+        } else if (name == "consumerEuicc") {
+            if (!value.is_boolean())
+                return false;
+            stmt.bind(1, static_cast<long>(value.get<bool>() ? 1 : 0));
+        } else {
+            if (!value.is_string())
+                return false;
+            stmt.bind(1, value.get<std::string>());
+        }
+        stmt.bind(2, eid_value);
+        stmt.step();
+        if (sqlite3_changes(g_db) != 1) {
+            LOG_ERROR("eUICC: cannot write eUICC parameter, eID=", eid_value, ", name=", name);
+            return false;
+        }
+    } catch (const std::exception &e) {
+        LOG_ERROR("eUICC: cannot write eUICC parameter, eID=", eid_value, ", name=", name, ": ",
+                  e.what());
+        return false;
+    }
+    LOG_INFO("eUICC: writing eUICC parameter, eID=", eid_value, ", name=", name,
+             ", value=", value.dump());
+    return true;
+}
+
+void cleanup()
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    mark_stuck(config().rest_timeout_stuck);
+    mark_noshow(config().rest_timeout_noshow);
+    delete_expired(config().rest_timeout_expired);
+}
+
+void euicc_setparam()
+{
+    // An eUICC procedure in the context of this module has nothing to do
+    // with any of the procedures specified in GSMA SGP.22 or SGP.32. Here an
+    // eUICC procedure is a virtual procedure where parameters in the euicc
+    // table are set.
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    struct Pending {
+        std::string resource_id;
+        std::string eid_value;
+        Json order;
+    };
+    std::vector<Pending> pending;
+    {
+        Stmt stmt("SELECT resourceId, eidValue, orderJson FROM rest WHERE status='new' AND "
+                  "facility='euicc'");
+        while (stmt.step())
+            pending.push_back({stmt.column_text(0), stmt.column_text(1),
+                               parse_json_or(stmt.column_text(2), Json())});
+    }
+    for (const Pending &entry : pending) {
+        euicc_create_if_not_exist(entry.eid_value);
+        if (entry.order.is_object() && entry.order.contains("euicc") &&
+            entry.order["euicc"].is_array()) {
+            for (const Json &param : entry.order["euicc"])
+                handle_euicc_param(entry.resource_id, entry.eid_value, param);
+        } else {
+            rest_set_status(entry.resource_id, "done",
+                            Json::array({Json{{"procedureError", "badOrder"}}}), "");
+        }
+    }
+}
+
+} // namespace db
+} // namespace eim

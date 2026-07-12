@@ -21,17 +21,127 @@
 using namespace eim;
 using Json = nlohmann::json;
 
-// esipa_asn1_handler_SUITE:get_eim_package_no_pending
-static void test_get_eim_package_no_pending()
+// Card initialization: an unknown eUICC polls the eIM for the very first
+// time. The eIM automatically queues an eUICC data request and a
+// listProfileInfo PSMO; their results populate the device page.
+static void test_card_initialization()
 {
-    Bytes eid = hex_to_binary("1032547698BADCFEEFCDAB8967452301");
+    const std::string eid_hex = "1032547698BADCFEEFCDAB8967452301";
+    Bytes eid = hex_to_binary(eid_hex);
     Tlv request =
         Tlv::make(tag::GetEimPackageRequest, std::vector<Tlv>{Tlv::make(tag::APP_ICCID, eid)});
-    esipa::HandlerResult result = esipa::handle_asn1("test-pid", request);
-    CHECK(!result.unsupported);
-    // Expected: getEimPackageResponse with eimPackageError
-    // noEimPackageAvailable(1)
-    CHECK_EQ(binary_to_hex(result.response), "BF4F03020101");
+
+    // 1st poll: the eIM creates the device and hands out the eUICC data
+    // request of the card initialization
+    esipa::HandlerResult r1 = esipa::handle_asn1("init-pid", request);
+    Tlv resp1 = Tlv::parse_all(r1.response);
+    CHECK_EQ(resp1.tag, tag::GetEimPackageResponse);
+    Tlv edr = resp1.get(tag::IpaEuiccDataRequest);
+    CHECK_EQ(binary_to_hex(edr.get(tag::APP_TAG_LIST).value), "BF2288A9A5A6");
+    CHECK(db::device_get(eid_hex).has_value());
+
+    // the eSIM answers with its card data (euiccInfo2 with firmware version
+    // 147.17.16 and the ETSI TS 102 226 extended card resources,
+    // ipaCapabilities and deviceInfo with the IMEI)
+    Bytes resources = encode_tlvs(std::vector<Tlv>{
+        Tlv::make_integer(tag::CTX_1, 12),      // installed applications
+        Tlv::make_integer(tag::CTX_2, 143396),  // free non volatile memory
+        Tlv::make_integer(tag::CTX_3, 6249),    // free volatile memory
+    });
+    Tlv iot_info = Tlv::make(0xB4, std::vector<Tlv>{Tlv::make(
+        tag::CTX_C0, std::vector<Tlv>{Tlv::make(tag::OCTET_STRING, hex_to_binary("010200"))})});
+    Tlv euicc_info2 = Tlv::make(tag::EUICCInfo2,
+                                std::vector<Tlv>{
+                                    Tlv::make(tag::CTX_3, hex_to_binary("931110")), // 147.17.16
+                                    Tlv::make(tag::CTX_4, resources),
+                                    iot_info,
+                                });
+    Tlv ipa_capabilities = Tlv::make(tag::CTX_C8,
+                                     std::vector<Tlv>{
+                                         Tlv::make(tag::CTX_0, hex_to_binary("0040")),
+                                         Tlv::make(tag::CTX_1, hex_to_binary("0080")),
+                                     });
+    Tlv device_info = Tlv::make(tag::CTX_C9,
+                                std::vector<Tlv>{
+                                    Tlv::make(tag::CTX_0, hex_to_binary("35923271")),
+                                    Tlv::make(tag::CTX_2, hex_to_binary("53292317003676F0")),
+                                });
+    Tlv ipa_euicc_data =
+        Tlv::make(tag::CTX_C0, std::vector<Tlv>{euicc_info2, ipa_capabilities, device_info});
+    Tlv data_response = Tlv::make(
+        tag::ProvideEimPackageResult,
+        std::vector<Tlv>{Tlv::make(tag::IpaEuiccDataResponse, std::vector<Tlv>{ipa_euicc_data})});
+    esipa::HandlerResult r2 = esipa::handle_asn1("init-pid", data_response);
+    CHECK_EQ(binary_to_hex(r2.response), "BF5000");
+
+    std::optional<db::DeviceRow> device = db::device_get(eid_hex);
+    CHECK(device.has_value());
+    if (device) {
+        CHECK_EQ(device->info.value("cardVersion", ""), "147.17.16");
+        CHECK_EQ(device->info.value("ipaVersion", ""), "1.2.0");
+        CHECK_EQ(device->info.value("imei", ""), "359232710063670");
+        CHECK_EQ(device->info.value("freeNonVolatileMemory", 0), 143396);
+        CHECK_EQ(device->info.value("freeVolatileMemory", 0), 6249);
+        CHECK_EQ(device->info.value("installedApplications", 0), 12);
+        CHECK_EQ(device->info["supportedProtocols"].dump(), R"(["ipaRetrieveHttps"])");
+        CHECK_EQ(device->info["ipaFeatures"].dump(), R"(["indirectRspServerCommunication"])");
+        CHECK_EQ(device->last_event, "EUICC DATA RESPONSE");
+    }
+
+    // 2nd poll: the eIM hands out the listProfileInfo package
+    esipa::HandlerResult r3 = esipa::handle_asn1("init-pid", request);
+    Tlv resp3 = Tlv::parse_all(r3.response);
+    Tlv package_request = resp3.get(tag::EuiccPackageRequest);
+    Tlv package_signed = package_request.get(tag::SEQUENCE);
+    Tlv psmo_list = package_signed.get(tag::CTX_C0);
+    CHECK_EQ(psmo_list.children().at(0).tag, tag::ProfileInfoListRequest);
+
+    // the eSIM reports the installed profiles
+    Tlv profile = Tlv::make(tag::ProfileInfo,
+                            std::vector<Tlv>{
+                                Tlv::make(tag::APP_ICCID, hex_to_binary("8932042000011444702F")),
+                                Tlv::make_integer(tag::ProfileState, 1),
+                                Tlv::make_string(0x91, "BICS"),
+                                Tlv::make_integer(0x95, 2),
+                            });
+    Tlv list_result =
+        Tlv::make(tag::ProfileInfoListResponse,
+                  std::vector<Tlv>{Tlv::make(tag::CTX_C0, std::vector<Tlv>{profile})});
+    Tlv euicc_result = Tlv::make(tag::SEQUENCE, std::vector<Tlv>{list_result});
+    Tlv result_data = Tlv::make(tag::SEQUENCE,
+                                std::vector<Tlv>{
+                                    Tlv::make_string(tag::CTX_0, config().eim_id),
+                                    package_signed.get(tag::CTX_1), // counterValue
+                                    package_signed.get(tag::CTX_2), // transactionId
+                                    Tlv::make_integer(tag::CTX_3, 1),
+                                    euicc_result,
+                                });
+    Tlv result_signed = Tlv::make(tag::CTX_C0,
+                                  std::vector<Tlv>{
+                                      result_data,
+                                      Tlv::make(tag::APP_SIGNATURE, hex_to_binary("00")),
+                                  });
+    Tlv package_result = Tlv::make(
+        tag::ProvideEimPackageResult,
+        std::vector<Tlv>{Tlv::make(tag::EuiccPackageResult, std::vector<Tlv>{result_signed})});
+    esipa::handle_asn1("init-pid", package_result);
+
+    device = db::device_get(eid_hex);
+    CHECK(device.has_value());
+    if (device) {
+        CHECK_EQ(device->profiles.size(), static_cast<size_t>(1));
+        CHECK_EQ(device->profiles[0].value("iccid", ""), "8932042000011444702F");
+        CHECK_EQ(device->profiles[0].value("profileState", ""), "enabled");
+        CHECK_EQ(device->profiles[0].value("serviceProviderName", ""), "BICS");
+        CHECK_EQ(device->profiles[0].value("profileClass", ""), "operational");
+    }
+
+    // 3rd poll: the initialization is complete, no eIM package is pending
+    // (this is the original esipa_asn1_handler_SUITE:get_eim_package_no_pending
+    // expectation)
+    esipa::HandlerResult r4 = esipa::handle_asn1("init-pid", request);
+    CHECK(!r4.unsupported);
+    CHECK_EQ(binary_to_hex(r4.response), "BF4F03020101");
 }
 
 // onomondo_eim_SUITE:eim_info_endpoint
@@ -84,8 +194,10 @@ static void test_psmo_end_to_end(int esipa_port, int rest_port)
     httplib::Result listed = rest_client.Get("/psmo/list/");
     CHECK(listed && listed->status == 200);
     Json list = Json::parse(listed->body);
-    CHECK(list["resourceIdList"].size() == 1);
-    CHECK_EQ(list["resourceIdList"][0], resource_id);
+    bool in_list = false;
+    for (const Json &entry : list["resourceIdList"])
+        in_list = in_list || entry == resource_id;
+    CHECK(in_list);
 
     // the IPAd asks for the eIM package
     Bytes eid = hex_to_binary(eid_hex);
@@ -181,6 +293,22 @@ static void test_psmo_end_to_end(int esipa_port, int rest_port)
     CHECK(ui && ui->status == 200);
     if (ui)
         CHECK(ui->body.find("onomondo-eim") != std::string::npos);
+
+    // the device endpoints know the eUICC (created on its first poll)
+    httplib::Result device_list = rest_client.Get("/device/list");
+    CHECK(device_list && device_list->status == 200);
+    CHECK(device_list->body.find(eid_hex) != std::string::npos);
+    httplib::Result device_info = rest_client.Get("/device/info/" + eid_hex);
+    CHECK(device_info && device_info->status == 200);
+    Json device_json = Json::parse(device_info->body);
+    CHECK_EQ(device_json["lastEvent"], "EUICC PACKAGE RESULT");
+    CHECK_EQ(device_json["euiccType"], "GSMA_SGP_22 (consumer, IoT emulation)");
+    // custom label round trip
+    httplib::Result label_set = rest_client.Post("/device/label/" + eid_hex,
+                                                 R"({"label":"lab device"})", "application/json");
+    CHECK(label_set && label_set->status == 200);
+    device_info = rest_client.Get("/device/info/" + eid_hex);
+    CHECK_EQ(Json::parse(device_info->body)["label"], "lab device");
 
     // an unsupported ESipa request is answered with 400
     Tlv bogus = Tlv::make(0xBF7F, std::vector<Tlv>{});
@@ -343,7 +471,7 @@ int main()
     CHECK(rest_port > 0);
     std::thread rest_thread([&rest_server] { rest_server.listen_after_bind(); });
 
-    test_get_eim_package_no_pending();
+    test_card_initialization();
     test_eim_info_endpoint(esipa_port);
     test_esipa_rejects_missing_protocol(esipa_port);
     test_psmo_end_to_end(esipa_port, rest_port);

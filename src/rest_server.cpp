@@ -4,6 +4,7 @@
 
 #include "rest_server.hpp"
 
+#include <ctime>
 #include <set>
 #include <unistd.h>
 
@@ -157,6 +158,103 @@ void handle_interpret(const httplib::Request &req, httplib::Response &res,
     res.set_content(response.dump(), "application/json");
 }
 
+// Decode the MCC/MNC from an rPLMN (3 octets coded as defined in 3GPP TS
+// 24.008, section 10.5.1.3).
+Json decode_rplmn(const std::string &rplmn_hex)
+{
+    try {
+        Bytes plmn = hex_to_binary(rplmn_hex);
+        if (plmn.size() != 3)
+            return Json();
+        auto digit = [](uint8_t nibble) { return std::string(1, "0123456789?????F"[nibble & 0x0f]); };
+        std::string mcc = digit(plmn[0]) + digit(plmn[0] >> 4) + digit(plmn[1]);
+        std::string mnc = digit(plmn[2]) + digit(plmn[2] >> 4);
+        if ((plmn[1] >> 4) != 0x0f)
+            mnc += digit(plmn[1] >> 4);
+        return Json{{"mcc", mcc}, {"mnc", mnc}};
+    } catch (const std::exception &) {
+        return Json();
+    }
+}
+
+Json device_to_json(const db::DeviceRow &device)
+{
+    long now = static_cast<long>(std::time(nullptr));
+    Json out = Json{
+        {"eidValue", device.eid_value},
+        {"label", device.label},
+        {"firstSeen", device.first_seen},
+        {"lastSeen", device.last_seen},
+        {"lastEvent", device.last_event},
+        {"secondsSinceLastSeen", now - device.last_seen},
+        {"rplmn", device.rplmn},
+        {"info", device.info},
+        {"profiles", device.profiles},
+    };
+    Json plmn = decode_rplmn(device.rplmn);
+    if (!plmn.is_null())
+        out["plmn"] = plmn;
+    return out;
+}
+
+// List all devices (eUICCs) that ever contacted this eIM.
+void handle_device_list(const httplib::Request &, httplib::Response &res)
+{
+    Json devices = Json::array();
+    for (const db::DeviceRow &device : db::device_list())
+        devices.push_back(device_to_json(device));
+    res.set_content(Json{{"devices", devices}}.dump(), "application/json");
+}
+
+// Full device information for the device page of the web UI.
+void handle_device_info(const httplib::Request &, httplib::Response &res,
+                        const std::string &eid_value)
+{
+    std::optional<db::DeviceRow> device = db::device_get(eid_value);
+    if (!device) {
+        res.status = 404;
+        res.set_content("{\"status\": \"absent\"}", "application/json");
+        return;
+    }
+    Json out = device_to_json(*device);
+    // add the eUICC master data kept by the eIM
+    Json euicc = Json::object();
+    if (auto counter = db::euicc_param_get(eid_value, "counterValue"))
+        euicc["counterValue"] = *counter;
+    if (auto token = db::euicc_param_get(eid_value, "associationToken"))
+        euicc["associationToken"] = *token;
+    if (auto consumer = db::euicc_param_get(eid_value, "consumerEuicc"))
+        euicc["consumerEuicc"] = *consumer;
+    if (auto algo = db::euicc_param_get(eid_value, "signAlgo"))
+        euicc["signAlgo"] = *algo;
+    if (auto pubkey = db::euicc_param_get(eid_value, "signPubKey"))
+        euicc["signPubKeySet"] = pubkey->is_string() && !pubkey->get<std::string>().empty();
+    out["euicc"] = euicc;
+    bool consumer = euicc.value("consumerEuicc", false);
+    out["euiccType"] = consumer ? "GSMA_SGP_22 (consumer, IoT emulation)" : "GSMA_SGP_32";
+    out["eimId"] = config().eim_id;
+    res.set_content(out.dump(), "application/json");
+}
+
+// Set the custom label of a device.
+void handle_device_label(const httplib::Request &req, httplib::Response &res,
+                         const std::string &eid_value)
+{
+    Json body = Json::parse(req.body, nullptr, false);
+    if (body.is_discarded() || !body.is_object() || !body.contains("label") ||
+        !body["label"].is_string()) {
+        res.status = 400;
+        res.set_content("{\"status\": \"error\"}", "application/json");
+        return;
+    }
+    if (!db::device_set_label(eid_value, body["label"].get<std::string>())) {
+        res.status = 404;
+        res.set_content("{\"status\": \"absent\"}", "application/json");
+        return;
+    }
+    res.set_content("{\"status\": \"ok\"}", "application/json");
+}
+
 // Serve the order management web UI (a self contained HTML page).
 void handle_ui(const httplib::Request &, httplib::Response &res)
 {
@@ -214,6 +312,17 @@ void handle_info(const httplib::Request &req, httplib::Response &res)
 
 void setup_routes(httplib::Server &server)
 {
+    // Note: the device routes must be registered before the generic
+    // /{facility}/... routes, cpp-httplib matches in registration order.
+    server.Get("/device/list", handle_device_list);
+    server.Get(R"(/device/info/([0-9A-Fa-f]+))",
+               [](const httplib::Request &req, httplib::Response &res) {
+                   handle_device_info(req, res, req.matches[1]);
+               });
+    server.Post(R"(/device/label/([0-9A-Fa-f]+))",
+                [](const httplib::Request &req, httplib::Response &res) {
+                    handle_device_label(req, res, req.matches[1]);
+                });
     server.Post(R"(/([^/]+)/create/?)", [](const httplib::Request &req, httplib::Response &res) {
         std::string facility = req.matches[1];
         if (!valid_facility(facility)) {

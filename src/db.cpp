@@ -257,6 +257,19 @@ void init(const std::string &db_path)
          " state TEXT NOT NULL)");
     exec("DELETE FROM work");
 
+    // The device table stores everything the eIM learns about a device from
+    // the ESipa traffic: connection history and the card data collected
+    // during the card initialization (see esipa_handler.cpp).
+    exec("CREATE TABLE IF NOT EXISTS device ("
+         " eidValue TEXT PRIMARY KEY,"
+         " label TEXT NOT NULL DEFAULT '',"
+         " firstSeen INTEGER NOT NULL,"
+         " lastSeen INTEGER NOT NULL,"
+         " lastEvent TEXT NOT NULL DEFAULT '',"
+         " rplmn TEXT NOT NULL DEFAULT '',"
+         " info TEXT NOT NULL DEFAULT '{}',"
+         " profiles TEXT NOT NULL DEFAULT '[]')");
+
     // The euicc table stores the eUICC master data, such as the eID and the
     // counterValue that is required for the replay protection.
     exec("CREATE TABLE IF NOT EXISTS euicc ("
@@ -608,6 +621,121 @@ bool euicc_param_set(const std::string &eid_value, const std::string &name, cons
     LOG_INFO("eUICC: writing eUICC parameter, eID=", eid_value, ", name=", name,
              ", value=", value.dump());
     return true;
+}
+
+bool device_touch(const std::string &eid_value, const std::string &event,
+                  const std::string &rplmn_hex)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    long now = now_seconds();
+    bool created = false;
+    {
+        Stmt check("SELECT eidValue FROM device WHERE eidValue=?1");
+        check.bind(1, eid_value);
+        if (!check.step()) {
+            Stmt ins("INSERT INTO device (eidValue, firstSeen, lastSeen, lastEvent) "
+                     "VALUES (?1, ?2, ?2, ?3)");
+            ins.bind(1, eid_value).bind(2, now).bind(3, event);
+            ins.step();
+            LOG_NOTICE("Device: first connection of unknown eUICC, eID=", eid_value);
+            created = true;
+        }
+    }
+    if (!created) {
+        if (rplmn_hex.empty()) {
+            Stmt upd("UPDATE device SET lastSeen=?1, lastEvent=?2 WHERE eidValue=?3");
+            upd.bind(1, now).bind(2, event).bind(3, eid_value);
+            upd.step();
+        } else {
+            Stmt upd("UPDATE device SET lastSeen=?1, lastEvent=?2, rplmn=?3 WHERE eidValue=?4");
+            upd.bind(1, now).bind(2, event).bind(3, rplmn_hex).bind(4, eid_value);
+            upd.step();
+        }
+    } else if (!rplmn_hex.empty()) {
+        Stmt upd("UPDATE device SET rplmn=?1 WHERE eidValue=?2");
+        upd.bind(1, rplmn_hex).bind(2, eid_value);
+        upd.step();
+    }
+    return created;
+}
+
+bool device_update_info(const std::string &eid_value, const Json &patch)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Json info = Json::object();
+    {
+        Stmt stmt("SELECT info FROM device WHERE eidValue=?1");
+        stmt.bind(1, eid_value);
+        if (!stmt.step())
+            return false;
+        info = parse_json_or(stmt.column_text(0), Json::object());
+    }
+    if (!info.is_object())
+        info = Json::object();
+    for (auto it = patch.begin(); it != patch.end(); ++it)
+        info[it.key()] = it.value();
+    Stmt upd("UPDATE device SET info=?1 WHERE eidValue=?2");
+    upd.bind(1, info.dump()).bind(2, eid_value);
+    upd.step();
+    LOG_INFO("Device: updating card data, eID=", eid_value, ", patch=", patch.dump());
+    return true;
+}
+
+bool device_set_profiles(const std::string &eid_value, const Json &profiles)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Stmt upd("UPDATE device SET profiles=?1 WHERE eidValue=?2");
+    upd.bind(1, profiles.dump()).bind(2, eid_value);
+    upd.step();
+    if (sqlite3_changes(g_db) != 1)
+        return false;
+    LOG_INFO("Device: updating installed profiles, eID=", eid_value);
+    return true;
+}
+
+bool device_set_label(const std::string &eid_value, const std::string &label)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Stmt upd("UPDATE device SET label=?1 WHERE eidValue=?2");
+    upd.bind(1, label).bind(2, eid_value);
+    upd.step();
+    return sqlite3_changes(g_db) == 1;
+}
+
+static DeviceRow device_from_stmt(Stmt &stmt)
+{
+    DeviceRow row;
+    row.eid_value = stmt.column_text(0);
+    row.label = stmt.column_text(1);
+    row.first_seen = stmt.column_long(2);
+    row.last_seen = stmt.column_long(3);
+    row.last_event = stmt.column_text(4);
+    row.rplmn = stmt.column_text(5);
+    row.info = parse_json_or(stmt.column_text(6), Json::object());
+    row.profiles = parse_json_or(stmt.column_text(7), Json::array());
+    return row;
+}
+
+std::optional<DeviceRow> device_get(const std::string &eid_value)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Stmt stmt("SELECT eidValue, label, firstSeen, lastSeen, lastEvent, rplmn, info, profiles "
+              "FROM device WHERE eidValue=?1");
+    stmt.bind(1, eid_value);
+    if (!stmt.step())
+        return std::nullopt;
+    return device_from_stmt(stmt);
+}
+
+std::vector<DeviceRow> device_list()
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    std::vector<DeviceRow> out;
+    Stmt stmt("SELECT eidValue, label, firstSeen, lastSeen, lastEvent, rplmn, info, profiles "
+              "FROM device ORDER BY lastSeen DESC");
+    while (stmt.step())
+        out.push_back(device_from_stmt(stmt));
+    return out;
 }
 
 void cleanup()

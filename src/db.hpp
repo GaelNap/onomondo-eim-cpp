@@ -88,6 +88,33 @@ std::optional<Json> euicc_param_get(const std::string &eid_value, const std::str
 // Set an eUICC parameter by name.
 bool euicc_param_set(const std::string &eid_value, const std::string &name, const Json &value);
 
+// -- device master data (populated from ESipa traffic) --
+
+struct DeviceRow {
+    std::string eid_value;
+    std::string label;
+    long first_seen = 0;
+    long last_seen = 0;
+    std::string last_event;
+    std::string rplmn; // hex, MCC/MNC of the last registered PLMN (if reported)
+    Json info;         // parsed card data (euiccInfo2, deviceInfo, ipaCapabilities, ...)
+    Json profiles;     // installed profiles (from listProfileInfo results)
+};
+
+// Record ESipa activity of an eUICC: updates lastSeen/lastEvent (and the
+// rPLMN when given) and creates the device entry when the EID is seen for
+// the very first time. Returns true when the device was newly created.
+bool device_touch(const std::string &eid_value, const std::string &event,
+                  const std::string &rplmn_hex = "");
+// Merge the given members into the parsed card data of the device.
+bool device_update_info(const std::string &eid_value, const Json &patch);
+// Replace the installed profiles list of the device.
+bool device_set_profiles(const std::string &eid_value, const Json &profiles);
+// Set the custom label of the device.
+bool device_set_label(const std::string &eid_value, const std::string &label);
+std::optional<DeviceRow> device_get(const std::string &eid_value);
+std::vector<DeviceRow> device_list();
+
 // -- recurring maintenance (also invoked by the internal timer) --
 
 void cleanup();

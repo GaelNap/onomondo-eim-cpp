@@ -13,6 +13,51 @@ configurable via the `webui_path` configuration parameter) and talks to the
 regular REST API of the eIM, so everything shown in the UI can also be done
 with plain HTTP requests (see [REST API](rest_api.md)).
 
+### Devices (home page)
+
+The home page lists all devices (eUICCs) known to this eIM. A device appears
+automatically the first time its IPAd polls the eIM with an
+ESipa.GetEimPackageRequest — no manual registration is needed. Since such an
+eUICC is unknown on eIM side, the eIM reacts to the first poll by scheduling
+two *card initialization* orders:
+
+1. an eUICC data request (eDR) collecting `euiccInfo2`, `ipaCapabilities`,
+   `deviceInfo` and the EUM/eUICC certificates, and
+2. a `listProfileInfo` PSMO collecting the installed profiles.
+
+The card picks these up with its next polls; the results populate the device
+page. The collected data is refreshed whenever a later eDR or
+`listProfileInfo` order completes.
+
+### Device page
+
+Clicking an EID opens the device page with four sections:
+
+* **Overall information**: EID, card version (`euiccFirmwareVer`), IMEI (from
+  `deviceInfo`), supported protocols and IPA version/mode (from
+  `ipaCapabilities`/`iotSpecificInfo`), free non-volatile and volatile
+  memory (from the ETSI TS 102 226 `extCardResource`), and an editable
+  custom label. MSISDN/IMSI are not visible at ESipa level and are shown
+  as "-".
+* **Card status**: connection indicator (Live/Recent/Offline based on the
+  last ESipa activity), last event, last registered PLMN (MCC/MNC from the
+  `rPLMN` field of the GetEimPackageRequest), dates of first/last
+  connection, time since last connection and the eUICC type.
+* **Installed Profiles**: ICCID, service provider, profile name, profile
+  class and state of each profile reported by `listProfileInfo`.
+* **Applet Configuration**: the IPA capabilities (feature/protocol flags)
+  and the eIM association data (replay protection counter, association
+  token, consumer eUICC flag, learned eUICC signing key).
+
+The `Create order` button jumps to the order page with the EID prefilled;
+the order list is then filtered to that device.
+
+The underlying REST endpoints are:
+
+* `GET /device/list`: all known devices,
+* `GET /device/info/{eid}`: full device information,
+* `POST /device/label/{eid}` with `{"label": "..."}`: set the custom label.
+
 ### Creating orders
 
 The left panel creates PSMO (Profile State Management Operation) or eCO (eIM

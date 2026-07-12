@@ -3,46 +3,95 @@
  Copyright (c) 2025 Onomondo ApS & sysmocom - s.f.m.c. GmbH. All rights reserved.
  SPDX-License-Identifier: AGPL-3.0-only
 
- Order management web UI of onomondo-eim. Served by the REST server at /ui.
- Result interpretation follows the GSMA SGP.32 v1.2 ASN.1 definitions
- (asn1/sgp.32-1.2-Final_IPAe_configuration.asn), rendered from the JSON tree
- produced by the /{facility}/interpret/{resourceId} endpoint.
+ Web UI of onomondo-eim, served by the REST server at /ui.
+
+ Pages (hash routed):
+   #/                    device list (home)
+   #/device/<EID>        device page: Overall information, Card status,
+                         Installed Profiles, Applet Configuration
+   #/orders[/<EID>]      order creation and monitoring
+
+ The device page data is collected automatically: when an unknown eUICC
+ polls the eIM for the first time (ESipa.GetEimPackageRequest), the eIM
+ queues card initialization orders (eUICC data request + listProfileInfo)
+ whose results populate the page. Result interpretation follows the GSMA
+ SGP.32 v1.2 ASN.1 definitions (asn1/sgp.32-1.2-Final_IPAe_configuration.asn).
 -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>onomondo-eim &mdash; eUICC orders</title>
+<title>onomondo-eim</title>
 <style>
   :root {
-    --bg: #f4f6f8; --panel: #ffffff; --border: #d8dee5; --text: #1c2733;
-    --muted: #5c6b7a; --accent: #0b6bcb; --accent-dark: #084e94;
+    --bg: #f2f4f7; --panel: #ffffff; --border: #dde3ea; --text: #1c2733;
+    --muted: #5c6b7a; --accent: #0b3d91; --link: #0b6bcb;
     --ok: #1a7f37; --warn: #b58105; --err: #b42318; --chip: #eef2f6;
     --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   }
   * { box-sizing: border-box; }
   body { margin: 0; font: 14px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--text); }
-  header { background: #10222f; color: #fff; padding: 10px 20px; display: flex; align-items: baseline; gap: 14px; }
+  header { background: #10222f; color: #fff; padding: 10px 20px; display: flex; align-items: center; gap: 18px; }
   header h1 { font-size: 17px; margin: 0; font-weight: 600; }
-  header .sub { color: #9fb3c3; font-size: 12px; }
-  main { display: grid; grid-template-columns: 430px 1fr; gap: 16px; padding: 16px 20px; align-items: start; }
-  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
-  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
-  .panel > h2 { font-size: 14px; margin: 0; padding: 10px 14px; border-bottom: 1px solid var(--border); }
-  .panel .body { padding: 14px; }
-  label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 2px; }
-  input[type=text], select { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: 5px; font-size: 13px; background: #fff; }
-  input.mono { font-family: var(--mono); }
-  .row { display: flex; gap: 10px; }
-  .row > div { flex: 1; }
-  .check { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 13px; }
-  .check label { margin: 0; color: var(--text); }
-  button { border: 1px solid var(--border); background: #fff; color: var(--text); border-radius: 5px; padding: 6px 12px; font-size: 13px; cursor: pointer; }
+  header nav a { color: #9fb3c3; text-decoration: none; margin-right: 14px; font-size: 13px; }
+  header nav a.active, header nav a:hover { color: #fff; }
+  header .sub { color: #9fb3c3; font-size: 12px; margin-left: auto; }
+  main { padding: 14px 20px 30px; max-width: 1500px; margin: 0 auto; }
+  .crumbs { font-size: 13px; color: var(--muted); padding: 4px 0 12px; }
+  .crumbs a { color: var(--link); text-decoration: none; }
+  .pagehead { display: flex; align-items: center; gap: 12px; background: var(--panel);
+              border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; }
+  .pagehead h2 { margin: 0; font-size: 17px; color: var(--accent); font-weight: 700; }
+  .pagehead .spacer { flex: 1; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 14px; }
+  .panel > h3 { font-size: 14px; margin: 0; padding: 11px 16px; font-weight: 700; }
+  .panel .body { padding: 0 16px 14px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start; }
+  @media (max-width: 1000px) { .grid2 { grid-template-columns: 1fr; } }
+  table.kv { width: 100%; border-collapse: collapse; }
+  table.kv td { padding: 5px 0; font-size: 13px; border: 0; }
+  table.kv td.k { color: var(--muted); width: 46%; }
+  table.kv td.v { text-align: right; font-weight: 500; word-break: break-all; }
+  table.list { width: 100%; border-collapse: collapse; }
+  table.list th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600;
+                  padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  table.list td { padding: 9px 10px; font-size: 13px; border-bottom: 1px solid #eef1f5; }
+  table.list tr:last-child td { border-bottom: 0; }
+  table.list a { color: var(--link); text-decoration: none; font-family: var(--mono); }
+  .badge { font-size: 11px; font-weight: 700; letter-spacing: .3px; border-radius: 10px; padding: 2px 9px; white-space: nowrap; }
+  .badge.live { background: #d8f3dc; color: var(--ok); }
+  .badge.recent { background: #fff3cd; color: var(--warn); }
+  .badge.offline { background: #e9edf1; color: var(--muted); }
+  .badge.enabled { background: #d8f3dc; color: var(--ok); }
+  .badge.disabled { background: #e9edf1; color: var(--muted); }
+  .badge.new { background: #fff3cd; color: var(--warn); }
+  .badge.work { background: #d7e9ff; color: #084e94; }
+  .badge.done-ok { background: #d8f3dc; color: var(--ok); }
+  .badge.done-err { background: #fde2e0; color: var(--err); }
+  .chip { background: var(--chip); border-radius: 4px; padding: 1px 7px; font-size: 11.5px; color: var(--muted); }
+  .mono { font-family: var(--mono); }
+  button { border: 1px solid var(--border); background: #fff; color: var(--text); border-radius: 5px;
+           padding: 6px 12px; font-size: 13px; cursor: pointer; }
   button:hover { background: var(--chip); }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-  button.primary:hover { background: var(--accent-dark); }
+  button.primary:hover { background: #082e6e; }
   button.small { padding: 2px 8px; font-size: 12px; }
   button.danger { color: var(--err); }
+  .checkgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+               gap: 6px 16px; padding: 4px 0; }
+  .checkgrid .item { display: flex; justify-content: space-between; align-items: center;
+                     font-size: 12.5px; color: var(--muted); padding: 3px 0; }
+  .tick { color: var(--ok); font-weight: 700; }
+  .cross { color: #a7b3bf; font-weight: 700; }
+  .subcard { border: 1px solid var(--border); border-radius: 6px; padding: 10px 14px; margin-top: 10px; background: #fbfcfd; }
+  .subcard h4 { margin: 0 0 6px; font-size: 12.5px; color: var(--accent); }
+  .empty { color: var(--muted); text-align: center; padding: 26px 0; }
+  .hint { font-size: 12px; color: var(--muted); }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 2px; }
+  input[type=text], select { width: 100%; padding: 6px 8px; border: 1px solid var(--border);
+                             border-radius: 5px; font-size: 13px; background: #fff; }
+  .check { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 13px; }
+  .check label { margin: 0; color: var(--text); }
   .tabs { display: flex; gap: 6px; margin-bottom: 10px; }
   .tabs button { flex: 1; }
   .tabs button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
@@ -55,23 +104,20 @@
   .order { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 10px; background: var(--panel); }
   .order-head { display: flex; align-items: center; gap: 10px; padding: 9px 12px; cursor: pointer; flex-wrap: wrap; }
   .order-head:hover { background: #f8fafc; }
-  .badge { font-size: 11px; font-weight: 700; letter-spacing: .3px; border-radius: 10px; padding: 2px 9px; white-space: nowrap; }
-  .badge.new { background: #fff3cd; color: var(--warn); }
-  .badge.work { background: #d7e9ff; color: var(--accent-dark); }
-  .badge.done-ok { background: #d8f3dc; color: var(--ok); }
-  .badge.done-err { background: #fde2e0; color: var(--err); }
-  .chip { background: var(--chip); border-radius: 4px; padding: 1px 7px; font-size: 11.5px; color: var(--muted); }
   .order-head .rid { font-family: var(--mono); font-size: 12px; color: var(--muted); }
   .order-head .eid { font-family: var(--mono); font-size: 12px; }
   .order-body { border-top: 1px solid var(--border); padding: 12px 14px; display: none; }
   .order.open .order-body { display: block; }
   .order-body h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); margin: 12px 0 6px; }
   .order-body h3:first-child { margin-top: 0; }
-  pre.json, pre.hex { background: #0f1720; color: #d5e3f0; border-radius: 6px; padding: 10px; font-family: var(--mono); font-size: 12px; overflow-x: auto; margin: 0; white-space: pre-wrap; word-break: break-all; }
+  pre.json, pre.hex { background: #0f1720; color: #d5e3f0; border-radius: 6px; padding: 10px;
+                      font-family: var(--mono); font-size: 12px; overflow-x: auto; margin: 0;
+                      white-space: pre-wrap; word-break: break-all; }
   pre.hex { color: #9ecbff; }
   .tree, .tree ul { list-style: none; margin: 0; padding-left: 18px; }
-  .tree { padding-left: 0; border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; background: #fbfcfd; font-family: var(--mono); font-size: 12.5px; }
-  .tree .fname { color: var(--accent-dark); font-weight: 600; }
+  .tree { padding-left: 0; border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px;
+          background: #fbfcfd; font-family: var(--mono); font-size: 12.5px; }
+  .tree .fname { color: #084e94; font-weight: 600; }
   .tree .ftype { color: var(--muted); }
   .tree .ftag { color: #8250df; }
   .tree .fval { color: #0a3069; }
@@ -79,68 +125,271 @@
   .tree .ferr { color: var(--err); font-weight: 600; }
   .toolbar { display: flex; align-items: center; gap: 12px; padding: 0 0 12px; }
   .toolbar .spacer { flex: 1; }
-  .hint { font-size: 12px; color: var(--muted); }
-  .empty { color: var(--muted); text-align: center; padding: 30px 0; }
 </style>
 </head>
 <body>
 <header>
   <h1>onomondo-eim</h1>
+  <nav>
+    <a href="#/" id="navDevices">Devices</a>
+    <a href="#/orders" id="navOrders">Orders</a>
+  </nav>
   <span class="sub" id="eimInfo">connecting&hellip;</span>
-  <span class="sub" style="margin-left:auto">result interpretation: GSMA SGP.32 v1.2</span>
 </header>
-<main>
-
-  <!-- ==================== create order ==================== -->
-  <div class="panel">
-    <h2>New order</h2>
-    <div class="body">
-      <label for="eid">EID (eidValue, 32 hex digits)</label>
-      <input type="text" id="eid" class="mono" maxlength="32" placeholder="89882119900000000000000000000005">
-
-      <div class="tabs" style="margin-top:12px">
-        <button id="tabPsmo" class="active" onclick="setOrderType('psmo')">PSMO order</button>
-        <button id="tabEco" onclick="setOrderType('eco')">eCO order</button>
-      </div>
-
-      <div id="ops"></div>
-
-      <div class="addop">
-        <select id="opSelect"></select>
-        <button onclick="addOperation()">+ Add operation</button>
-      </div>
-
-      <div style="margin-top:14px; display:flex; gap:10px; align-items:center">
-        <button class="primary" onclick="submitOrder()">Create order</button>
-        <span class="hint">stays <b>pending</b> until the eSIM polls the eIM (GetEimPackageRequest)</span>
-      </div>
-      <div id="createMsg"></div>
-    </div>
-  </div>
-
-  <!-- ==================== orders ==================== -->
-  <div class="panel">
-    <h2>Orders</h2>
-    <div class="body">
-      <div class="toolbar">
-        <span class="hint">status: <span class="badge new">PENDING</span> waiting for eSIM &nbsp;
-          <span class="badge work">IN&nbsp;PROGRESS</span> eSIM is executing &nbsp;
-          <span class="badge done-ok">DONE</span> result received</span>
-        <span class="spacer"></span>
-        <label class="check" style="margin:0"><input type="checkbox" id="autoRefresh" checked> auto refresh</label>
-        <button class="small" onclick="refreshOrders()">Refresh</button>
-      </div>
-      <div id="orders"><div class="empty">no orders yet</div></div>
-    </div>
-  </div>
-</main>
+<main id="main"></main>
 
 <script>
 "use strict";
 
-/* ------------------------------------------------------------------ *
- * operation catalogue: form fields per PSMO / eCO operation
- * ------------------------------------------------------------------ */
+/* ================================================================== *
+ * helpers
+ * ================================================================== */
+function escapeHtml(text) {
+  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function isHex(value) { return /^([0-9A-Fa-f]{2})+$/.test(value); }
+function fmtDate(seconds) {
+  if (!seconds) return "-";
+  const d = new Date(seconds * 1000);
+  return d.toLocaleDateString() + " - " + d.toLocaleTimeString();
+}
+function fmtAgo(seconds) {
+  if (seconds === null || seconds === undefined) return "-";
+  if (seconds < 0) seconds = 0;
+  const w = Math.floor(seconds / 604800), d = Math.floor(seconds % 604800 / 86400),
+        h = Math.floor(seconds % 86400 / 3600), m = Math.floor(seconds % 3600 / 60),
+        s = Math.floor(seconds % 60);
+  const parts = [];
+  if (w) parts.push(w + "w"); if (d) parts.push(d + "d"); if (h) parts.push(h + "h");
+  if (m && !w) parts.push(m + "m"); if (s && !w && !d && !h) parts.push(s + "s");
+  return (parts.slice(0, 3).join(" ") || "0s") + " ago";
+}
+function connBadge(seconds) {
+  if (seconds === null || seconds === undefined) return '<span class="badge offline">Never</span>';
+  if (seconds < 120) return '<span class="badge live">Live</span>';
+  if (seconds < 3600) return '<span class="badge recent">Recent</span>';
+  return '<span class="badge offline">Offline</span>';
+}
+function kvRow(key, value) {
+  return '<tr><td class="k">' + escapeHtml(key) + '</td><td class="v">' + value + "</td></tr>";
+}
+const dash = '<span class="hint">-</span>';
+
+let eimId = "eIM";
+async function loadInfo() {
+  try {
+    const info = await (await fetch("/")).json();
+    eimId = info.eimId;
+    document.getElementById("eimInfo").textContent =
+        "eimId " + info.eimId + " · v" + info.vsn + " · ESipa " + info.esipaIp + ":" + info.esipaPort;
+    window.eimConfigurationData = info.eimConfigurationData;
+  } catch (e) {
+    document.getElementById("eimInfo").textContent = "info endpoint unreachable";
+  }
+}
+
+/* ================================================================== *
+ * router
+ * ================================================================== */
+let refreshTimer = null;
+function route() {
+  if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
+  const hash = location.hash || "#/";
+  const deviceMatch = hash.match(/^#\/device\/([0-9A-Fa-f]+)/);
+  const ordersMatch = hash.match(/^#\/orders(?:\/([0-9A-Fa-f]+))?/);
+  document.getElementById("navDevices").classList.toggle("active", !ordersMatch);
+  document.getElementById("navOrders").classList.toggle("active", !!ordersMatch);
+  if (deviceMatch) {
+    renderDevicePage(deviceMatch[1]);
+    refreshTimer = setInterval(() => renderDevicePage(deviceMatch[1], true), 3000);
+  } else if (ordersMatch) {
+    renderOrdersPage(ordersMatch[1] || null);
+    refreshTimer = setInterval(() => { if (autoRefreshEnabled()) refreshOrders(); }, 3000);
+  } else {
+    renderDevicesPage();
+    refreshTimer = setInterval(() => renderDevicesPage(true), 4000);
+  }
+}
+window.addEventListener("hashchange", route);
+
+/* ================================================================== *
+ * devices list (home)
+ * ================================================================== */
+async function renderDevicesPage(silent) {
+  let devices = [];
+  try {
+    devices = (await (await fetch("/device/list")).json()).devices || [];
+  } catch (e) { if (silent) return; }
+  let rows = "";
+  for (const device of devices) {
+    const profiles = (device.profiles || []).length;
+    rows += "<tr>" +
+        '<td><a href="#/device/' + device.eidValue + '">' + device.eidValue + "</a></td>" +
+        "<td>" + (device.label ? escapeHtml(device.label) : dash) + "</td>" +
+        "<td>" + connBadge(device.secondsSinceLastSeen) + "</td>" +
+        '<td class="hint">' + escapeHtml(device.lastEvent || "-") + "</td>" +
+        "<td>" + fmtAgo(device.secondsSinceLastSeen) + "</td>" +
+        "<td>" + fmtDate(device.firstSeen) + "</td>" +
+        "<td>" + (profiles || dash) + "</td>" +
+        "</tr>";
+  }
+  document.getElementById("main").innerHTML =
+      '<div class="crumbs">&#127968; Devices</div>' +
+      '<div class="pagehead"><h2>Devices</h2><span class="spacer"></span>' +
+      '<span class="hint">devices appear automatically on their first GetEimPackageRequest</span>' +
+      '<button onclick="renderDevicesPage()">&#8635; Refresh</button></div>' +
+      '<div class="panel"><div class="body" style="padding-top:8px">' +
+      (devices.length
+          ? '<table class="list"><tr><th>EID</th><th>Label</th><th>Connection</th><th>Last Event</th>' +
+            "<th>Last seen</th><th>First Connection</th><th>Profiles</th></tr>" + rows + "</table>"
+          : '<div class="empty">no devices yet &mdash; waiting for the first eSIM to poll this eIM</div>') +
+      "</div></div>";
+}
+
+/* ================================================================== *
+ * device page
+ * ================================================================== */
+function tickItem(label, on) {
+  return '<div class="item"><span>' + escapeHtml(label) + "</span>" +
+         (on ? '<span class="tick">&#10004;</span>' : '<span class="cross">&#10008;</span>') +
+         "</div>";
+}
+function valueItem(label, value) {
+  return '<div class="item"><span>' + escapeHtml(label) + '</span><span style="color:var(--text);font-weight:600">' +
+         value + "</span></div>";
+}
+
+async function editLabel(eid, current) {
+  const label = prompt("Custom label for " + eid, current || "");
+  if (label === null) return;
+  await fetch("/device/label/" + eid, { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ label: label }) });
+  renderDevicePage(eid);
+}
+
+async function renderDevicePage(eid, silent) {
+  let device = null;
+  try {
+    const response = await fetch("/device/info/" + eid);
+    if (response.ok) device = await response.json();
+  } catch (e) { if (silent) return; }
+
+  const crumbs = '<div class="crumbs">&#127968; <a href="#/">Devices</a> &nbsp;&#8250;&nbsp; EID: ' +
+                 eid + "</div>";
+  const head = '<div class="pagehead"><h2>EID: ' + eid + "</h2>" +
+      '<span class="spacer"></span>' +
+      '<button onclick="renderDevicePage(\'' + eid + '\')">&#8635; Refresh</button>' +
+      '<button class="primary" onclick="location.hash=\'#/orders/' + eid + '\'">&#10753; Create order</button>' +
+      "</div>";
+
+  if (!device) {
+    document.getElementById("main").innerHTML = crumbs + head +
+        '<div class="panel"><div class="body"><div class="empty">device unknown &mdash; it will appear ' +
+        "here after its first GetEimPackageRequest</div></div></div>";
+    return;
+  }
+
+  const info = device.info || {};
+  const euicc = device.euicc || {};
+
+  /* ---- Overall information ---- */
+  let overall = '<table class="kv">';
+  overall += kvRow("EID", '<span class="mono">' + device.eidValue + "</span>");
+  overall += kvRow("Card version", info.cardVersion ? escapeHtml(info.cardVersion) : dash);
+  overall += kvRow("IMEI", info.imei ? '<span class="mono">' + escapeHtml(info.imei) + "</span>" : dash);
+  overall += kvRow("MSISDN", dash);
+  overall += kvRow("IMSI", dash);
+  overall += kvRow("Supported protocol(s)",
+      (info.supportedProtocols || []).length ? escapeHtml(info.supportedProtocols.join(", ")) : dash);
+  overall += kvRow("IPA version", info.ipaVersion ? escapeHtml(info.ipaVersion) : dash);
+  overall += kvRow("IPA mode", info.ipaMode ? escapeHtml(info.ipaMode) : dash);
+  overall += kvRow("Non Volatile Free Memory",
+      info.freeNonVolatileMemory !== undefined ? info.freeNonVolatileMemory : dash);
+  overall += kvRow("Volatile Free Memory",
+      info.freeVolatileMemory !== undefined ? info.freeVolatileMemory : dash);
+  overall += kvRow("Order Routed To", escapeHtml(device.eimId || eimId));
+  overall += kvRow("Custom label", (device.label ? escapeHtml(device.label) : dash) +
+      ' <button class="small" onclick="editLabel(\'' + eid + "', '" +
+      escapeHtml(device.label || "") + '\')">&#9998;</button>');
+  overall += "</table>";
+
+  /* ---- Card status ---- */
+  let status = '<table class="kv">';
+  status += kvRow("Connection Indicator", connBadge(device.secondsSinceLastSeen));
+  status += kvRow("Last Event", device.lastEvent ? escapeHtml(device.lastEvent) : dash);
+  status += kvRow("Last registered PLMN", device.plmn
+      ? "MCC " + escapeHtml(device.plmn.mcc) + " / MNC " + escapeHtml(device.plmn.mnc)
+      : dash);
+  status += kvRow("Date of First Connection", fmtDate(device.firstSeen));
+  status += kvRow("Date of Last Connection", fmtDate(device.lastSeen));
+  status += kvRow("Time since last Connection", fmtAgo(device.secondsSinceLastSeen));
+  status += kvRow("eUICC Type", escapeHtml(device.euiccType || "GSMA_SGP_32"));
+  status += kvRow("SAS Accreditation",
+      info.sasAccreditationNumber ? escapeHtml(info.sasAccreditationNumber) : dash);
+  status += "</table>";
+
+  /* ---- Installed Profiles ---- */
+  const profiles = device.profiles || [];
+  let profileRows = "";
+  for (const profile of profiles) {
+    const state = (profile.profileState || "").toString();
+    profileRows += "<tr>" +
+        '<td class="mono">' + escapeHtml(profile.iccid || "-") + "</td>" +
+        "<td>" + escapeHtml(profile.serviceProviderName || "-") + "</td>" +
+        "<td>" + escapeHtml(profile.profileName || "-") + "</td>" +
+        "<td>" + escapeHtml((profile.profileClass || "-").toString().toUpperCase()) + "</td>" +
+        "<td>" + (state === "enabled" ? '<span class="badge enabled">Enabled</span>'
+                                      : '<span class="badge disabled">' +
+                                        escapeHtml(state ? state.charAt(0).toUpperCase() + state.slice(1) : "-") +
+                                        "</span>") + "</td></tr>";
+  }
+  const profilesHtml = profiles.length
+      ? '<table class="list"><tr><th>ICCID</th><th>Service Provider</th><th>Profile Name</th>' +
+        "<th>Profile Class</th><th>Status</th></tr>" + profileRows + "</table>"
+      : '<div class="empty">no profile information yet &mdash; collected by the card initialization ' +
+        "(listProfileInfo)</div>";
+
+  /* ---- Applet Configuration ---- */
+  const featureNames = ["directRspServerCommunication", "indirectRspServerCommunication",
+                        "eimDownloadDataHandling", "eimCtxParams1Generation",
+                        "eimProfileMetadataVerification", "minimizeEsipaBytes"];
+  const protocolNames = ["ipaRetrieveHttps", "ipaRetrieveCoaps", "ipaInjectHttps",
+                         "ipaInjectCoaps", "ipaProprietary"];
+  const features = info.ipaFeatures || [];
+  const protocols = info.supportedProtocols || [];
+  let ipaGrid = '<div class="checkgrid">';
+  for (const name of featureNames) ipaGrid += tickItem(name, features.includes(name));
+  for (const name of protocolNames) ipaGrid += tickItem(name, protocols.includes(name));
+  ipaGrid += "</div>";
+
+  let eimGrid = '<div class="checkgrid">';
+  eimGrid += valueItem("Counter Value (replay protection)",
+      euicc.counterValue !== undefined ? euicc.counterValue : "-");
+  eimGrid += valueItem("Association Token",
+      euicc.associationToken !== undefined ? euicc.associationToken : "-");
+  eimGrid += tickItem("Consumer eUICC (IoT emulation)", !!euicc.consumerEuicc);
+  eimGrid += tickItem("eUICC signing key learned", !!euicc.signPubKeySet);
+  eimGrid += valueItem("Signature algorithm", escapeHtml(euicc.signAlgo || "-"));
+  eimGrid += valueItem("Installed applications",
+      info.installedApplications !== undefined ? info.installedApplications : "-");
+  eimGrid += "</div>";
+
+  document.getElementById("main").innerHTML = crumbs + head +
+      '<div class="grid2">' +
+      '<div class="panel"><h3>Overall information</h3><div class="body">' + overall + "</div></div>" +
+      '<div class="panel"><h3>Card status</h3><div class="body">' + status + "</div></div>" +
+      "</div>" +
+      '<div class="panel"><h3>Installed Profiles</h3><div class="body" style="padding-top:4px">' +
+      profilesHtml + "</div></div>" +
+      '<div class="panel"><h3>Applet Configuration</h3><div class="body">' +
+      '<div class="subcard"><h4>IPA Capabilities</h4>' + ipaGrid + "</div>" +
+      '<div class="subcard"><h4>eIM Association &amp; Resilience</h4>' + eimGrid + "</div>" +
+      "</div></div>";
+}
+
+/* ================================================================== *
+ * orders page (create + monitor)
+ * ================================================================== */
 const OPERATIONS = {
   psmo: {
     enable: [
@@ -182,17 +431,54 @@ const OPERATIONS = {
 
 let orderType = "psmo";
 let opCounter = 0;
-let eimConfigurationData = null; // fetched from the info endpoint
+let orderEidFilter = null;
+
+function autoRefreshEnabled() {
+  const box = document.getElementById("autoRefresh");
+  return box && box.checked;
+}
+
+function renderOrdersPage(eid) {
+  orderEidFilter = eid;
+  const crumbs = '<div class="crumbs">&#127968; <a href="#/">Devices</a> &nbsp;&#8250;&nbsp; ' +
+      (eid ? '<a href="#/device/' + eid + '">EID: ' + eid + "</a> &nbsp;&#8250;&nbsp; Orders" : "Orders") +
+      "</div>";
+  document.getElementById("main").innerHTML = crumbs +
+    '<main style="display:grid;grid-template-columns:430px 1fr;gap:16px;padding:0;align-items:start" id="ordersGrid">' +
+    '<div class="panel"><h3>New order</h3><div class="body">' +
+      '<label for="eid">EID (eidValue, 32 hex digits)</label>' +
+      '<input type="text" id="eid" class="mono" maxlength="32" value="' + (eid || "") + '">' +
+      '<div class="tabs" style="margin-top:12px">' +
+        '<button id="tabPsmo" class="active" onclick="setOrderType(\'psmo\')">PSMO order</button>' +
+        '<button id="tabEco" onclick="setOrderType(\'eco\')">eCO order</button></div>' +
+      '<div id="ops"></div>' +
+      '<div class="addop"><select id="opSelect"></select>' +
+      '<button onclick="addOperation()">+ Add operation</button></div>' +
+      '<div style="margin-top:14px;display:flex;gap:10px;align-items:center">' +
+        '<button class="primary" onclick="submitOrder()">Create order</button>' +
+        '<span class="hint">stays <b>pending</b> until the eSIM polls the eIM</span></div>' +
+      '<div id="createMsg"></div>' +
+    "</div></div>" +
+    '<div class="panel"><h3>Orders' + (eid ? ' <span class="chip">EID ' + eid + "</span>" : "") +
+    '</h3><div class="body">' +
+      '<div class="toolbar"><span class="hint">' +
+        '<span class="badge new">PENDING</span> waiting for eSIM &nbsp;' +
+        '<span class="badge work">IN&nbsp;PROGRESS</span> eSIM is executing &nbsp;' +
+        '<span class="badge done-ok">DONE</span> result received</span>' +
+        '<span class="spacer"></span>' +
+        '<label class="check" style="margin:0"><input type="checkbox" id="autoRefresh" checked> auto refresh</label>' +
+        '<button class="small" onclick="refreshOrders()">Refresh</button></div>' +
+      '<div id="orders"><div class="empty">loading&hellip;</div></div>' +
+    "</div></div></main>";
+  setOrderType("psmo");
+  refreshOrders();
+}
 
 function setOrderType(type) {
   orderType = type;
   document.getElementById("tabPsmo").classList.toggle("active", type === "psmo");
   document.getElementById("tabEco").classList.toggle("active", type === "eco");
   document.getElementById("ops").innerHTML = "";
-  fillOpSelect();
-}
-
-function fillOpSelect() {
   const select = document.getElementById("opSelect");
   select.innerHTML = "";
   for (const name of Object.keys(OPERATIONS[orderType])) {
@@ -237,29 +523,17 @@ function addOperation() {
 }
 
 async function useOwnEimConfig(fieldId) {
-  if (!eimConfigurationData) {
-    try {
-      const info = await (await fetch("/")).json();
-      eimConfigurationData = info.eimConfigurationData;
-    } catch (e) { /* leave null */ }
-  }
-  if (eimConfigurationData)
-    document.getElementById(fieldId).value = eimConfigurationData;
+  if (!window.eimConfigurationData) await loadInfo();
+  if (window.eimConfigurationData)
+    document.getElementById(fieldId).value = window.eimConfigurationData;
 }
-
-/* ------------------------------------------------------------------ *
- * order submission
- * ------------------------------------------------------------------ */
-function isHex(value) { return /^([0-9A-Fa-f]{2})+$/.test(value); }
 
 function collectOperation(card) {
   const op = card.dataset.op;
-  const fields = OPERATIONS[orderType][op];
   const get = key => {
     const element = document.getElementById(card.id + "_" + key);
     return element ? (element.type === "checkbox" ? element.checked : element.value.trim()) : null;
   };
-
   if (orderType === "psmo") {
     if (op === "enable") {
       const iccid = get("iccid");
@@ -319,7 +593,6 @@ async function submitOrder() {
     if (cards.length === 0) throw "add at least one operation";
     const operations = [];
     for (const card of cards) operations.push(collectOperation(card));
-
     const body = { eidValue: eid.toUpperCase(), order: { [orderType]: operations } };
     const response = await fetch("/" + orderType + "/create/", {
       method: "POST",
@@ -327,11 +600,9 @@ async function submitOrder() {
       body: JSON.stringify(body),
     });
     if (!response.ok && response.status !== 303) throw "server answered HTTP " + response.status;
-    // the create endpoint redirects (303) to the lookup URL of the new resource
     const match = response.url.match(/\/lookup\/([0-9a-f-]+)/);
-    const resourceId = match ? match[1] : "?";
     message.className = "ok";
-    message.textContent = "✓ order created, resourceId " + resourceId +
+    message.textContent = "✓ order created, resourceId " + (match ? match[1] : "?") +
                           " — pending until the eSIM fetches it";
     document.getElementById("ops").innerHTML = "";
     refreshOrders();
@@ -341,9 +612,6 @@ async function submitOrder() {
   }
 }
 
-/* ------------------------------------------------------------------ *
- * order list
- * ------------------------------------------------------------------ */
 const FACILITIES = ["psmo", "eco", "download", "edr", "euicc"];
 const expanded = new Set();
 
@@ -359,11 +627,6 @@ function statusBadge(order) {
   return '<span class="chip">' + order.status + "</span>";
 }
 
-function escapeHtml(text) {
-  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-/* render the interpretation tree produced by /{facility}/interpret/{id} */
 function renderTree(node) {
   if (node === null || node === undefined) return "";
   let html = "<li>";
@@ -416,7 +679,7 @@ function renderOrder(order) {
             'onclick="deleteOrder(event, \'' + order.facility + "', '" + order.resourceId +
             '\')">delete order</button></div>';
   }
-  return '<div class="order' + (open ? " open" : "") + '" data-key="' + key + '">' +
+  return '<div class="order' + (open ? " open" : "") + '">' +
          '<div class="order-head" onclick="toggleOrder(\'' + key + '\')">' +
          statusBadge(order) +
          '<span class="chip">' + order.facility + "</span>" +
@@ -439,6 +702,8 @@ async function deleteOrder(event, facility, resourceId) {
 }
 
 async function refreshOrders() {
+  const container = document.getElementById("orders");
+  if (!container) return;
   const orders = [];
   for (const facility of FACILITIES) {
     let list;
@@ -450,35 +715,20 @@ async function refreshOrders() {
         const detail = await (await fetch("/" + facility + "/interpret/" + resourceId)).json();
         detail.facility = facility;
         detail.resourceId = resourceId;
+        if (orderEidFilter && (!detail.resource || detail.resource.eidValue !== orderEidFilter))
+          continue;
         orders.push(detail);
       } catch (e) { /* ignore */ }
     }
   }
   orders.sort((a, b) => parseInt(b.timestamp || 0, 10) - parseInt(a.timestamp || 0, 10));
-  const container = document.getElementById("orders");
   container.innerHTML = orders.length
       ? orders.map(renderOrder).join("")
-      : '<div class="empty">no orders yet</div>';
+      : '<div class="empty">no orders' + (orderEidFilter ? " for this EID" : "") + " yet</div>";
 }
 
-async function loadInfo() {
-  try {
-    const info = await (await fetch("/")).json();
-    document.getElementById("eimInfo").textContent =
-        "eimId " + info.eimId + " · v" + info.vsn + " · ESipa " + info.esipaIp + ":" +
-        info.esipaPort;
-    eimConfigurationData = info.eimConfigurationData;
-  } catch (e) {
-    document.getElementById("eimInfo").textContent = "info endpoint unreachable";
-  }
-}
-
-setOrderType("psmo");
 loadInfo();
-refreshOrders();
-setInterval(() => {
-  if (document.getElementById("autoRefresh").checked) refreshOrders();
-}, 3000);
+route();
 </script>
 </body>
 </html>

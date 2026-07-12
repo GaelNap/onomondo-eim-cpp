@@ -33,6 +33,170 @@ db::WorkItem must_pickup(const std::string &pid, const std::string &transaction_
     return *work;
 }
 
+// ---------------------------------------------------------------------
+// card initialization / device data capture
+// ---------------------------------------------------------------------
+
+// Format a VersionType (3 octets) as "x.y.z".
+std::string version_str(const Bytes &version)
+{
+    if (version.size() != 3)
+        return binary_to_hex(version);
+    return std::to_string(version[0]) + "." + std::to_string(version[1]) + "." +
+           std::to_string(version[2]);
+}
+
+// Decode a nibble swapped BCD string (IMEI coding, see 3GPP TS 23.003).
+std::string decode_bcd_swapped(const Bytes &data)
+{
+    static const char *digits = "0123456789ABCDEF";
+    std::string out;
+    for (uint8_t byte : data) {
+        out.push_back(digits[byte & 0x0f]);
+        out.push_back(digits[byte >> 4]);
+    }
+    while (!out.empty() && out.back() == 'F')
+        out.pop_back();
+    return out;
+}
+
+// Collect the set bits of a named BIT STRING into a JSON string array.
+Json bitstring_names(const Tlv &bits, std::initializer_list<const char *> names)
+{
+    Json out = Json::array();
+    unsigned bit = 0;
+    for (const char *name : names) {
+        if (bits.bitstring_bit(bit))
+            out.push_back(name);
+        bit++;
+    }
+    return out;
+}
+
+// Parse the card data contained in an IpaEuiccData ([A0] alternative of the
+// IpaEuiccDataResponse) and store it in the device table. This is what
+// populates the device page of the web UI; the data is requested from the
+// card automatically during the card initialization (see
+// handle_getEimPackage).
+void capture_ipa_euicc_data(const Tlv &ipa_euicc_data, const std::string &eid_hex)
+{
+    Json patch = Json::object();
+
+    if (auto euicc_info2 = ipa_euicc_data.find(tag::EUICCInfo2)) {
+        patch["euiccInfo2"] = binary_to_hex(euicc_info2->encode());
+        // SGP32-EUICCInfo2 ::= [34] SEQUENCE { profileVersion [1], svn [2],
+        // euiccFirmwareVer [3], extCardResource [4], ...,
+        // sasAcreditationNumber UTF8String, ipaMode [16],
+        // iotSpecificInfo [20] }
+        if (auto profile_version = euicc_info2->find(tag::CTX_1))
+            patch["profileVersion"] = version_str(profile_version->value);
+        if (auto svn = euicc_info2->find(tag::CTX_2))
+            patch["svn"] = version_str(svn->value);
+        if (auto firmware = euicc_info2->find(tag::CTX_3))
+            patch["cardVersion"] = version_str(firmware->value);
+        if (auto sas = euicc_info2->find(tag::UTF8STRING))
+            patch["sasAccreditationNumber"] = sas->as_string();
+        if (auto ipa_mode = euicc_info2->find(0x90))
+            patch["ipaMode"] = ipa_mode->as_integer() == 1 ? "IPAe" : "IPAd";
+        if (auto iot_info = euicc_info2->find(0xB4)) {
+            // IoTSpecificInfo ::= SEQUENCE { iotVersion [0] SEQUENCE OF
+            // VersionType }: the first entry is the SGP.32 version
+            // supported by the eUICC (aka the IPA version).
+            if (auto iot_version = iot_info->find(tag::CTX_C0)) {
+                std::vector<Tlv> versions = iot_version->children();
+                if (!versions.empty())
+                    patch["ipaVersion"] = version_str(versions[0].value);
+            }
+        }
+        if (auto resources = euicc_info2->find(tag::CTX_4)) {
+            // extCardResource (ETSI TS 102 226): '81' number of installed
+            // applications, '82' free non volatile memory, '83' free
+            // volatile memory
+            try {
+                for (const Tlv &entry : resources->children()) {
+                    if (entry.tag == tag::CTX_1)
+                        patch["installedApplications"] = entry.as_integer();
+                    else if (entry.tag == tag::CTX_2)
+                        patch["freeNonVolatileMemory"] = entry.as_integer();
+                    else if (entry.tag == tag::CTX_3)
+                        patch["freeVolatileMemory"] = entry.as_integer();
+                }
+            } catch (const std::exception &) {
+                // extCardResource is not parseable as TLV list; keep raw
+                patch["extCardResource"] = binary_to_hex(resources->value);
+            }
+        }
+    }
+
+    // ipaCapabilities [8]: constructed [A8]; some encoders use the
+    // primitive coded tag '88' as printed in the SGP.32 tables.
+    std::optional<Tlv> ipa_caps = ipa_euicc_data.find(tag::CTX_C8);
+    if (!ipa_caps)
+        ipa_caps = ipa_euicc_data.find(tag::CTX_8);
+    if (ipa_caps) {
+        if (auto features = ipa_caps->find(tag::CTX_0)) {
+            patch["ipaFeatures"] = bitstring_names(
+                *features, {"directRspServerCommunication", "indirectRspServerCommunication",
+                            "eimDownloadDataHandling", "eimCtxParams1Generation",
+                            "eimProfileMetadataVerification", "minimizeEsipaBytes"});
+        }
+        if (auto protocols = ipa_caps->find(tag::CTX_1)) {
+            patch["supportedProtocols"] = bitstring_names(
+                *protocols, {"ipaRetrieveHttps", "ipaRetrieveCoaps", "ipaInjectHttps",
+                             "ipaInjectCoaps", "ipaProprietary"});
+        }
+    }
+
+    if (auto device_info = ipa_euicc_data.find(tag::CTX_C9)) {
+        // DeviceInfo ::= SEQUENCE { tac [0], deviceCapabilities [1],
+        // imei [2] OPTIONAL }
+        if (auto tac = device_info->find(tag::CTX_0))
+            patch["tac"] = binary_to_hex(tac->value);
+        if (auto imei = device_info->find(tag::CTX_2))
+            patch["imei"] = decode_bcd_swapped(imei->value);
+    }
+
+    if (auto smdp = ipa_euicc_data.find(tag::CTX_0))
+        patch["defaultSmdpAddress"] = smdp->as_string();
+    if (auto token = ipa_euicc_data.find(tag::CTX_4))
+        patch["associationToken"] = token->as_integer();
+
+    if (!patch.empty())
+        db::device_update_info(eid_hex, patch);
+}
+
+// Store the installed profiles reported in a listProfileInfoResult. The
+// outcome JSON already carries the decoded profile list, so it is captured
+// from there.
+void capture_profiles_from_outcome(const Json &outcome, const std::string &eid_hex)
+{
+    if (!outcome.is_array())
+        return;
+    for (const Json &entry : outcome) {
+        if (!entry.is_object() || !entry.contains("listProfileInfoResult"))
+            continue;
+        const Json &result = entry["listProfileInfoResult"];
+        if (result.value("finalResult", "") == "successResult" &&
+            result.contains("profileInfoList"))
+            db::device_set_profiles(eid_hex, result["profileInfoList"]);
+    }
+}
+
+// Queue the card initialization orders for a newly seen eUICC: an eUICC
+// data request collecting euiccInfo2, ipaCapabilities, deviceInfo and the
+// certificates, plus a listProfileInfo PSMO for the installed profiles.
+// The card picks these up with its next GetEimPackageRequest polls; the
+// results populate the device page of the web UI.
+void create_card_init_orders(const std::string &eid_hex)
+{
+    LOG_NOTICE("Device: scheduling card initialization orders, eID=", eid_hex);
+    Json edr_order = Json{{"edr", Json{{"tagList", "BF2288A9A5A6"}}}};
+    db::rest_create("edr", eid_hex, edr_order);
+    Json psmo_order =
+        Json{{"psmo", Json::array({Json{{"listProfileInfo", Json{{"tagList", "5A9F70919295"}}}}})}};
+    db::rest_create("psmo", eid_hex, psmo_order);
+}
+
 std::string state_smdp_address(const db::WorkItem &work)
 {
     if (!work.state.is_object() || !work.state.contains("smdpAddress") ||
@@ -363,6 +527,15 @@ HandlerResult handle_getEimPackage(const std::string &pid, const Tlv &request)
     Tlv eid_value = request.get(tag::APP_ICCID);
     std::string eid_hex = binary_to_hex(eid_value.value);
 
+    // Track the device activity. When the EID is seen for the very first
+    // time, the eUICC is unknown on eIM side: queue the card initialization
+    // orders so that this (and the following) GetEimPackageRequest polls
+    // collect the card data shown on the device page.
+    std::optional<Tlv> rplmn = request.find(tag::CTX_1);
+    if (db::device_touch(eid_hex, "GET EIM PACKAGE REQUEST",
+                         rplmn ? binary_to_hex(rplmn->value) : ""))
+        create_card_init_orders(eid_hex);
+
     std::optional<db::WorkItem> work = db::work_fetch(eid_hex, pid);
 
     Tlv response_alternative = Tlv::make_integer(tag::INTEGER, 1); // noEimPackageAvailable
@@ -462,6 +635,7 @@ void handle_euiccPackageResult(const std::string &pid, const Tlv &package_result
 
     std::string transaction_id_hex = transactionId_from_euiccPackageResult(alternative);
     db::WorkItem work = must_pickup(pid, transaction_id_hex);
+    db::device_touch(work.eid_value, "EUICC PACKAGE RESULT");
 
     if (!crypto::verify_euiccPackageResultSigned(alternative, work.eid_value)) {
         db::work_finish(pid, procedure_error("euiccSignatureInvalid"),
@@ -494,6 +668,8 @@ void handle_euiccPackageResult(const std::string &pid, const Tlv &package_result
                 {Json{{"euiccPackageErrorCode", "counterValueMismatch"}}});
         } else if (alternative.tag == tag::CTX_C0) {
             outcome = rest_utils::euiccPackageResultDataSigned_to_outcome(*data);
+            // keep the installed profiles shown on the device page current
+            capture_profiles_from_outcome(outcome, work.eid_value);
         } else {
             std::optional<Tlv> error_code = data->find(tag::INTEGER);
             Json code = error_code ? rest_utils::euicc_package_error_code(error_code->as_integer())
@@ -548,6 +724,7 @@ HandlerResult handle_provideEimPackageResult(const std::string &pid, const Tlv &
         // drive-by store the eUICC public key so that we can use it later to
         // sign PSMOs or eCOs
         db::WorkItem work = must_pickup(pid, "");
+        db::device_touch(work.eid_value, "EUICC DATA RESPONSE");
         std::vector<Tlv> data_alternatives = alternative.children();
         if (data_alternatives.size() != 1)
             throw HandlerError("malformed ipaEuiccDataResponse");
@@ -563,6 +740,8 @@ HandlerResult handle_provideEimPackageResult(const std::string &pid, const Tlv &
                                            Tlv(tag::SEQUENCE, euicc_cert->value).encode(),
                                            work.eid_value);
             }
+            // capture the card data shown on the device page
+            capture_ipa_euicc_data(data_alternative, work.eid_value);
         }
         Json outcome = rest_utils::ipaEuiccDataResponse_to_outcome(data_alternative);
         db::work_finish(pid, outcome, binary_to_hex(request.encode()));

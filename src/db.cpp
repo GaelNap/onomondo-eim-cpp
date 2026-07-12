@@ -178,7 +178,10 @@ void delete_expired(long timeout)
     stmt.step();
 }
 
-// Process one "euicc" facility parameter, e.g. {"counterValue": 10}.
+// Process one "euicc" facility parameter, e.g. {"counterValue": 10}. The
+// special parameter {"read": true} does not update anything but reports the
+// current parameters as outcome ("read applet parameters" order of the web
+// UI).
 void handle_euicc_param(const std::string &resource_id, const std::string &eid_value,
                         const Json &param)
 {
@@ -190,6 +193,17 @@ void handle_euicc_param(const std::string &resource_id, const std::string &eid_v
     auto it = param.begin();
     const std::string name = it.key();
     const Json &value = it.value();
+    if (name == "read") {
+        Json parameters = Json::object();
+        for (const char *key : {"counterValue", "consumerEuicc", "associationToken", "signPubKey",
+                                "signAlgo"}) {
+            if (std::optional<Json> current = euicc_param_get(eid_value, key))
+                parameters[key] = *current;
+        }
+        rest_set_status(resource_id, "done",
+                        Json::array({Json{{"appletParameters", parameters}}}), "");
+        return;
+    }
     if (euicc_param_set(eid_value, name, value)) {
         rest_set_status(resource_id, "done", Json::array({Json{{"euiccUpdateResult", "ok"}}}), "");
     } else {

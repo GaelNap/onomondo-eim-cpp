@@ -60,25 +60,50 @@ The underlying REST endpoints are:
 
 ### Creating orders
 
-The left panel creates PSMO (Profile State Management Operation) or eCO (eIM
-Configuration Operation) orders:
+The `Create order` button (on a device page or on the orders page) opens the
+order creation page. The order type is selected through a drop down menu
+with three groups:
 
-* Enter the `EID` of the target eUICC (32 hex digits).
-* Select the order type (`PSMO order` / `eCO order`).
-* Add one or more operations. Each operation exposes its specific
-  parameters:
-  * PSMO: `enable` (ICCID, rollback flag), `disable` (ICCID), `delete`
-    (ICCID), `listProfileInfo` (search criteria, tag list), `getRAT`,
-    `configureAutoEnable` (auto enable flag, SM-DP+ OID/address)
-  * eCO: `addEim` / `updateEim` (EimConfigurationData as hex DER, with a
-    helper button that fills in the configuration data of this eIM
-    instance), `deleteEim` (eimId), `listEim`
-* Press `Create order`.
+* **PSMO**: Download Profile, Enable Profile, Disable Profile, Delete
+  Profile, Get eUICC Data, List Profile Info, Update Profile Fallback
+  Attribute
+* **eCO**: Register eIM, Update eIM, List eIM, Delete eIM
+* **Applet management**: Read Applet Parameters, Update Applet Parameters
+
+Each order type exposes its specific input fields. **Download Profile**
+follows the classic layout: `Download Using` selects between a
+matching ID (with the `Targeted Matching ID` download method; profile pools
+and CMPs are not supported by this eIM) and a raw activation code. With
+`Matching ID` selected, the activation code handed to the eSIM is composed
+as `1$<SM-DP+ address>$<matching ID>`. The `Advanced Configuration` toggle
+reveals the `Download Mode Hint` (Direct = contact SM-DP+ directly,
+Indirect = via eIM); the hint is stored with the order for documentation
+purposes, the download mode is ultimately decided by the IPA capabilities
+of the card.
+
+`Update Profile Fallback Attribute` maps to the SGP.32 v1.2
+`setFallbackAttribute`/`unsetFallbackAttribute` PSMOs. `Get eUICC Data`
+creates an eUICC data request (eDR) with a configurable tag list.
+`Register eIM`/`Update eIM` take the `EimConfigurationData` as hex DER (a
+helper button fills in the configuration of this eIM instance).
+
+The **applet management** orders operate on the eIM-local eUICC parameters
+(the `euicc` facility): `Read Applet Parameters` reports the current
+counter value, association token, consumer eUICC flag and signing key as
+the order outcome; `Update Applet Parameters` changes them.
+
+`⊕ Add Order` queues the currently configured operation so that several
+operations of the same category are combined into a single order (one
+signed eUICC package); it is disabled for order types that always travel
+alone (Download Profile, Get eUICC Data). `Create Order` submits and
+returns to the order list of the device.
 
 A created order stays **PENDING** until the eSIM (IPAd) polls the eIM with
 an ESipa.GetEimPackageRequest. At that point the order switches to
 **IN PROGRESS**; when the eSIM reports the result of the eUICC package
-(ESipa.ProvideEimPackageResult) the order becomes **DONE**.
+(ESipa.ProvideEimPackageResult) the order becomes **DONE**. (Applet
+management orders are executed locally by the eIM and complete within a few
+seconds.)
 
 ### Order results
 

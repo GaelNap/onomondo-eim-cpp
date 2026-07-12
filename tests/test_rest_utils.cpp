@@ -63,9 +63,37 @@ static void test_psmo_order()
     Tlv enable = package->get(tag::CTX_C0).children().at(0);
     CHECK_EQ(binary_to_hex(enable.encode()), "A30E5A0A989444999999990920F30500");
 
+    // v1.2 fallback attribute PSMOs
+    Json fallback_order = Json::parse(R"({"psmo": [
+        {"setFallbackAttribute": {"iccid": "989444999999990920F3"}},
+        {"unsetFallbackAttribute": {}}
+    ]})");
+    package = rest_utils::psmo_order_to_euiccPackageSigned(fallback_order, eid, transaction_id);
+    CHECK(package.has_value());
+    std::vector<Tlv> fallback_psmos = package->get(tag::CTX_C0).children();
+    CHECK_EQ(binary_to_hex(fallback_psmos.at(0).encode()), "A80C5A0A989444999999990920F3");
+    CHECK_EQ(binary_to_hex(fallback_psmos.at(1).encode()), "A900");
+
+    // ...and their result codes
+    Tlv fallback_results = Tlv::make(tag::SEQUENCE, std::vector<Tlv>{
+                                                        Tlv::make_integer(0x8D, 0),
+                                                        Tlv::make_integer(0x8E, 3),
+                                                    });
+    Tlv fallback_signed = Tlv::make(tag::SEQUENCE, std::vector<Tlv>{
+                                                       Tlv::make_string(tag::CTX_0, "eIM"),
+                                                       Tlv::make_integer(tag::CTX_1, 2),
+                                                       Tlv::make_integer(tag::CTX_3, 1),
+                                                       fallback_results,
+                                                   });
+    CHECK_EQ(rest_utils::euiccPackageResultDataSigned_to_outcome(fallback_signed).dump(),
+             R"([{"setFallbackAttributeResult":"ok"},{"unsetFallbackAttributeResult":"fallbackProfileEnabled"}])");
+
     // malformed orders are rejected
     CHECK(!rest_utils::psmo_order_to_euiccPackageSigned(Json::parse(R"({"psmo": [{"bad": {}}]})"),
                                                         eid, transaction_id)
+               .has_value());
+    CHECK(!rest_utils::psmo_order_to_euiccPackageSigned(
+               Json::parse(R"({"psmo": [{"setFallbackAttribute": {}}]})"), eid, transaction_id)
                .has_value());
     CHECK(!rest_utils::psmo_order_to_euiccPackageSigned(
                Json::parse(R"({"psmo": [{"enable": {"iccid": "9894"}}]})"), eid, transaction_id)
@@ -175,6 +203,38 @@ static void test_outcomes()
              R"([{"euiccDataResult":{"edrResult":"incorrectTagList"}}])");
 }
 
+// "Applet management" orders on the euicc facility: read the current
+// parameters and update them.
+static void test_applet_parameter_orders()
+{
+    // read order: the outcome carries the current parameter snapshot
+    std::optional<std::string> read_id =
+        db::rest_create("euicc", EID_HEX, Json::parse(R"({"euicc": [{"read": true}]})"));
+    CHECK(read_id.has_value());
+    db::euicc_setparam(); // normally invoked by the recurring timer
+    std::optional<db::RestRow> row = db::rest_lookup(*read_id, "euicc");
+    CHECK(row.has_value());
+    if (row) {
+        CHECK_EQ(row->status, "done");
+        CHECK(row->outcome.is_array() && row->outcome.size() == 1);
+        const Json &params = row->outcome[0]["appletParameters"];
+        CHECK(params.contains("counterValue"));
+        CHECK(params.contains("associationToken"));
+        CHECK(params.contains("consumerEuicc"));
+        CHECK_EQ(params.value("signAlgo", ""), "prime256v1");
+    }
+
+    // update order: set a parameter and read it back
+    std::optional<std::string> update_id = db::rest_create(
+        "euicc", EID_HEX, Json::parse(R"({"euicc": [{"associationToken": 42}]})"));
+    CHECK(update_id.has_value());
+    db::euicc_setparam();
+    row = db::rest_lookup(*update_id, "euicc");
+    CHECK(row && row->outcome.dump() == R"([{"euiccUpdateResult":"ok"}])");
+    std::optional<Json> token = db::euicc_param_get(EID_HEX, "associationToken");
+    CHECK(token && token->get<long>() == 42);
+}
+
 int main()
 {
     Config cfg;
@@ -189,6 +249,7 @@ int main()
     test_eco_order();
     test_edr_order();
     test_outcomes();
+    test_applet_parameter_orders();
 
     db::shutdown();
     return test_result("test_rest_utils");

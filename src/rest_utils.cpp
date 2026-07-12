@@ -111,6 +111,27 @@ std::optional<Tlv> psmo_to_asn_getRAT(const Json &psmo)
     return Tlv::make(tag::CTX_C6, std::vector<Tlv>{});
 }
 
+// setFallbackAttribute [8] SEQUENCE {iccid} / unsetFallbackAttribute [9]
+// SEQUENCE {} (GSMA SGP.32 v1.2 PSMOs)
+std::optional<Tlv> psmo_to_asn_setFallbackAttribute(const Json &psmo)
+{
+    std::optional<Bytes> iccid = json_hex(psmo, "iccid");
+    if (!iccid || psmo.size() != 1) {
+        LOG_ERROR("REST: order with bad setFallbackAttribute PSMO: ", psmo.dump());
+        return std::nullopt;
+    }
+    return Tlv::make(tag::CTX_C8, std::vector<Tlv>{Tlv::make(tag::APP_ICCID, *iccid)});
+}
+
+std::optional<Tlv> psmo_to_asn_unsetFallbackAttribute(const Json &psmo)
+{
+    if (!psmo.is_object() || !psmo.empty()) {
+        LOG_ERROR("REST: order with bad unsetFallbackAttribute PSMO: ", psmo.dump());
+        return std::nullopt;
+    }
+    return Tlv::make(tag::CTX_C9, std::vector<Tlv>{});
+}
+
 std::optional<Tlv> psmo_to_asn_configureAutoEnable(const Json &psmo)
 {
     if (!psmo.is_object() || !psmo.contains("autoEnableFlag") ||
@@ -435,6 +456,17 @@ Json euicc_result_data_to_json(const Tlv &result_data)
     case tag::CTX_12: // rollbackResult
         return Json{{"rollbackResult",
                      named_integer(result_data.as_integer(), {{0, "ok"}, {127, "undefinedError"}})}};
+    case 0x8D: // setFallbackAttributeResult (SGP.32 v1.2)
+        return Json{{"setFallbackAttributeResult",
+                     named_integer(result_data.as_integer(),
+                                   {{0, "ok"}, {1, "iccidOrAidNotFound"}, {2, "fallbackNotAllowed"},
+                                    {3, "fallbackProfileEnabled"}, {127, "undefinedError"}})}};
+    case 0x8E: // unsetFallbackAttributeResult (SGP.32 v1.2)
+        return Json{{"unsetFallbackAttributeResult",
+                     named_integer(result_data.as_integer(),
+                                   {{0, "ok"}, {2, "noFallbackAttribute"},
+                                    {3, "fallbackProfileEnabled"}, {7, "commandError"},
+                                    {127, "undefinedError"}})}};
     case tag::INTEGER: // processingTerminated
         return Json{{"processingTerminated",
                      named_integer(result_data.as_integer(),
@@ -496,6 +528,10 @@ std::optional<Tlv> psmo_order_to_euiccPackageSigned(const Json &order, const Byt
             return psmo_to_asn_getRAT(psmo);
         if (kind == "configureAutoEnable")
             return psmo_to_asn_configureAutoEnable(psmo);
+        if (kind == "setFallbackAttribute")
+            return psmo_to_asn_setFallbackAttribute(psmo);
+        if (kind == "unsetFallbackAttribute")
+            return psmo_to_asn_unsetFallbackAttribute(psmo);
         LOG_ERROR("REST: order with unknown/unsupported PSMO: ", psmo_order.dump());
         return std::nullopt;
     };

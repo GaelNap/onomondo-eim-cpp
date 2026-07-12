@@ -1,0 +1,11 @@
+{
+  "name": "onomondo-eim-webui-preview",
+  "version": "0.0.2",
+  "private": true,
+  "description": "Standalone preview of the onomondo-eim web UI (demo mode, no C++ backend required). The actual eIM is a C++ application built with CMake, see doc/build.md.",
+  "scripts": {
+    "dev": "node webui/serve.js",
+    "start": "node webui/serve.js",
+    "preview": "node webui/serve.js"
+  }
+}

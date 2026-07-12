@@ -267,6 +267,18 @@ void handle_ui(const httplib::Request &, httplib::Response &res)
     }
 }
 
+// The demo dataset referenced by the UI (only actually used when the UI
+// runs without a backend; served here so the script tag resolves).
+void handle_demo_data(const httplib::Request &, httplib::Response &res)
+{
+    try {
+        res.set_content(read_file(config().webui_path + "/demo-data.js"), "text/javascript");
+    } catch (const std::exception &) {
+        res.status = 404;
+        res.set_content("// no demo data", "text/javascript");
+    }
+}
+
 // Output a list with basic information about the eIM instance
 void handle_info(const httplib::Request &req, httplib::Response &res)
 {
@@ -367,6 +379,7 @@ void setup_routes(httplib::Server &server)
                    handle_interpret(req, res, facility, req.matches[2]);
                });
     server.Get("/ui", handle_ui);
+    server.Get("/demo-data.js", handle_demo_data);
     server.Get("/", handle_info);
 }
 

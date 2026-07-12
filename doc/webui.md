@@ -13,6 +13,42 @@ configurable via the `webui_path` configuration parameter) and talks to the
 regular REST API of the eIM, so everything shown in the UI can also be done
 with plain HTTP requests (see [REST API](rest_api.md)).
 
+### Previewing the UI without the eIM (demo mode)
+
+The UI can be viewed standalone, without building or running the C++
+backend. When no eIM REST API is reachable, the page automatically switches
+to **demo mode** (indicated by a banner): it serves a dataset captured from
+a live onomondo-eim instance (`webui/demo-data.js`), so the device pages
+and the order results — including raw ESipa data and its SGP.32 v1.2
+interpretation — are authentic backend output. Orders created in demo mode
+are simulated locally: a fake eSIM "polls" a few seconds later and
+completes them (PENDING &rarr; IN&nbsp;PROGRESS &rarr; DONE).
+
+Ways to preview:
+
+* **Local, with node**:
+
+  ```
+  $ node webui/serve.js        # or: npm run dev
+  ```
+
+  then open http://localhost:3000
+
+* **Local, any static server**:
+
+  ```
+  $ cd webui && python3 -m http.server 3000
+  ```
+
+* **Bolt.new / StackBlitz**: import the GitHub repository; the root
+  `package.json` makes it run `node webui/serve.js` automatically (`dev`
+  script). Open the preview and the UI starts in demo mode.
+
+To refresh the demo dataset after UI/backend changes, run a local eIM with
+a simulated card and re-capture (see the capture notes in the dataset file
+header). When the same page is served by a running eIM (at `/ui`), the
+backend is detected and the demo mode stays off.
+
 ### Devices (home page)
 
 The home page lists all devices (eUICCs) known to this eIM. A device appears

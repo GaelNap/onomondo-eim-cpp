@@ -10,7 +10,8 @@
    #/device/<EID>        device page: Overall information, Card status,
                          Installed Profiles, Applet Configuration
    #/create[/<EID>]      order creation page (order type via drop down:
-                         PSMO / eCO / applet management)
+                         PSMO / eCO / applet management, mock-up style
+                         forms with check boxes, radios and file drop zones)
    #/orders[/<EID>]      order monitoring
 
  The device page data is collected automatically: when an unknown eUICC
@@ -118,6 +119,22 @@
                             background: #fff; left: 3px; top: 3px; transition: .15s; }
   .switch input:checked + .slider { background: var(--accent); }
   .switch input:checked + .slider::before { transform: translateX(19px); }
+  .formchecks { display: grid; grid-template-columns: repeat(3, minmax(150px, 1fr));
+                gap: 12px 18px; padding-top: 8px; }
+  .formchecks.cols2 { grid-template-columns: repeat(2, minmax(150px, 1fr)); }
+  .checkitem { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer;
+               margin: 0; color: var(--text); }
+  .checkitem input { accent-color: var(--accent); width: 15px; height: 15px; flex: none; margin: 0; }
+  .fieldgrid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 18px; align-items: end; }
+  .fieldgrid2 label { margin-top: 0; }
+  .dropzone { border: 2px dashed #b9c4e0; border-radius: 8px; background: #f6f7fe;
+              padding: 22px 10px; text-align: center; color: var(--muted); font-size: 13px;
+              cursor: pointer; }
+  .dropzone.drag { border-color: var(--accent); background: #eef0fb; }
+  .dropzone .dz-icon { font-size: 20px; color: var(--accent); }
+  .dropzone a { color: var(--link); text-decoration: underline; }
+  .dropzone .dz-file { color: var(--ok); font-weight: 600; }
+  .dropzone .hint { display: block; margin-top: 4px; }
   .formfoot { display: flex; align-items: center; gap: 10px; border-top: 1px solid var(--border);
               padding: 14px 0 2px; margin-top: 8px; }
   .formfoot .spacer { flex: 1; }
@@ -441,6 +458,7 @@ const ORDER_TYPES = {
   deleteEim: { label: "Delete eIM", group: "eCO", facility: "eco", batch: true },
   readApplet: { label: "Read Applet Parameters", group: "Applet management", facility: "euicc", batch: true },
   updateApplet: { label: "Update Applet Parameters", group: "Applet management", facility: "euicc", batch: true },
+  updateAppletV3: { label: "Update Applet V3 Configuration", group: "Applet management", facility: "ipaconfig", batch: true },
 };
 
 let createEid = null;      // EID the order is created for (from the route)
@@ -497,6 +515,10 @@ function onOrderTypeChange() {
   const container = document.getElementById("typeFields");
   container.addEventListener("input", () => { formDirty = true; });
   container.addEventListener("change", () => { formDirty = true; });
+  const pollToggle = document.getElementById("apV3Poll");
+  const fbToggle = document.getElementById("apV3Fb");
+  if (pollToggle) pollToggle.addEventListener("change", apV3Toggle);
+  if (fbToggle) fbToggle.addEventListener("change", apV3Toggle);
   updateFootButtons();
 }
 
@@ -511,6 +533,83 @@ function radio(name, value, label, sublabel, checked, disabled, extra) {
       (extra ? ' onchange="' + extra + '"' : "") + ">" +
       "<span>" + label + (sublabel ? '<span class="sublabel">' + sublabel + "</span>" : "") +
       "</span></label>";
+}
+function checkitem(name, value, label, checked, id) {
+  return '<label class="checkitem"><input type="checkbox"' +
+      (name ? ' name="' + name + '" value="' + value + '"' : "") +
+      (id ? ' id="' + id + '"' : "") + (checked ? " checked" : "") + ">" +
+      "<span>" + label + "</span></label>";
+}
+function checkedValues(name) {
+  return Array.from(document.querySelectorAll('input[name="' + name + '"]:checked'))
+      .map(box => box.value);
+}
+function isChecked(id) {
+  const box = document.getElementById(id);
+  return !!(box && box.checked);
+}
+
+// The data objects selectable for a "Get eUICC Data" order, [tagList tag,
+// label] in the layout of the mock-up (members of the SGP.32 IpaEuiccData).
+const EDR_DATA_LIST = [
+  ["A9", "Device Information"], ["BF22", "Euicc Info 2"], ["83", "Root SM-DS address"],
+  ["A5", "EUM certificate"], ["A6", "EUICC certificate"], ["80", "Default SM-DP+ address"],
+  ["BF20", "Euicc Info 1"], ["84", "Association Token"], ["88", "IPA Capability"],
+];
+
+// The ProfileInfo members queried by "List Profile Info" (SGP.22 ProfileInfo
+// tags incl. the SGP.32 v1.2 emergency/fallback additions).
+const PROFILE_DATA_LIST = [
+  ["5A", "ICCID"], ["92", "Profile Name"], ["9F7B", "Emergency Profile"],
+  ["4F", "ISD-P Application Identifier"], ["95", "Profile Class"], ["9F67", "Fallback Allowed"],
+  ["9F70", "Profile State"], ["91", "Service Provider Name"], ["9F26", "Fallback Profile"],
+];
+
+// -- file drop zones (eIM Public Key / TLS Certificate uploads) --
+let uploadedFiles = {}; // id -> {name, content} (content: PEM text or hex DER)
+
+function dropzone(id) {
+  uploadedFiles[id] = null;
+  return '<div class="dropzone" ondragover="dzOver(event)" ondragleave="dzLeave(event)" ' +
+      'ondrop="dzDrop(event, \'' + id + '\')" ' +
+      'onclick="document.getElementById(\'' + id + 'Input\').click()">' +
+      '<div class="dz-icon">&#128462;&#8613;</div>' +
+      '<div id="' + id + 'Label">Drag your files here or <a>choose file</a></div>' +
+      '<span class="hint">(max 1MB)</span>' +
+      '<input type="file" id="' + id + 'Input" style="display:none" ' +
+      'onchange="dzPick(event, \'' + id + '\')"></div>';
+}
+function dzOver(event) { event.preventDefault(); event.currentTarget.classList.add("drag"); }
+function dzLeave(event) { event.currentTarget.classList.remove("drag"); }
+function dzDrop(event, id) {
+  event.preventDefault();
+  event.currentTarget.classList.remove("drag");
+  if (event.dataTransfer.files.length) dzRead(id, event.dataTransfer.files[0]);
+}
+function dzPick(event, id) {
+  if (event.target.files.length) dzRead(id, event.target.files[0]);
+}
+function dzRead(id, file) {
+  if (file.size > 1024 * 1024) {
+    showCreateMsg("err", "✗ " + file.name + " is larger than 1MB");
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    const bytes = new Uint8Array(reader.result);
+    // PEM files travel as text, raw DER files as hex
+    const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    const content = text.includes("-----BEGIN")
+        ? text
+        : Array.from(bytes).map(b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+    uploadedFiles[id] = { name: file.name, content: content };
+    document.getElementById(id + "Label").innerHTML =
+        '<span class="dz-file">&#10004; ' + escapeHtml(file.name) +
+        "</span> &mdash; <a>choose another file</a>";
+    formDirty = true;
+    showCreateMsg("", "");
+  };
+  reader.readAsArrayBuffer(file);
 }
 
 function renderTypeFields(typeKey) {
@@ -538,15 +637,19 @@ function renderTypeFields(typeKey) {
   case "deleteProfile":
     return formrow("ICCID", '<input type="text" id="fIccid" class="mono" placeholder="ICCID (hex)">', true);
   case "getEuiccData":
-    return formrow("Tag List", '<input type="text" id="fTagList" class="mono" value="BF2288A9A5A6">', true) +
-           formrow("", '<span class="hint">data objects to fetch: BF22 = euiccInfo2, 88 = ipaCapabilities, ' +
-               "A9 = deviceInfo, A5/A6 = EUM/eUICC certificate, BF2B = notifications</span>");
+    return formrow("Data List", '<div class="formchecks">' +
+               EDR_DATA_LIST.map(([tagHex, label]) => checkitem("edrTag", tagHex, label)).join("") +
+               "</div>", true) +
+           formrow("EUICC CiPKId", '<input type="text" id="fCiPKId" class="mono" ' +
+               'placeholder="CI Public Key Identifier">');
   case "listProfileInfo":
-    return formrow("Search Criteria", '<select id="fCriteria"><option value="">(none)</option>' +
+    return formrow("Default Queried Data", '<div class="formchecks">' +
+               PROFILE_DATA_LIST.map(([tagHex, label]) => checkitem("profileTag", tagHex, label, true)).join("") +
+               "</div>") +
+           formrow("Search Criteria", '<select id="fCriteria"><option value="">(none)</option>' +
                '<option value="iccid">ICCID</option><option value="isdpAid">ISD-P AID</option>' +
                '<option value="profileClass">Profile Class</option></select>') +
-           formrow("Criteria Value", '<input type="text" id="fCriteriaValue" class="mono" placeholder="hex value">') +
-           formrow("Tag List", '<input type="text" id="fTagList" class="mono" value="5A9F70919295">');
+           formrow("Criteria Value", '<input type="text" id="fCriteriaValue" class="mono" placeholder="hex value">');
   case "updateFallback":
     return formrow("Operation", '<div class="radio-group">' +
                radio("fbOp", "set", "Set fallback attribute", "mark a profile as fallback profile", true, false,
@@ -559,10 +662,37 @@ function renderTypeFields(typeKey) {
            "</div>";
   case "registerEim":
   case "updateEim":
-    return formrow("EimConfigurationData", '<input type="text" id="fEimCfg" class="mono" ' +
-               'placeholder="hex DER encoded EimConfigurationData">' +
+    return formrow("", '<select id="fEimIdType"><option value="oid">OID</option>' +
+               '<option value="fqdn">FQDN</option><option value="proprietary">Proprietary</option>' +
+               "</select>") +
+           formrow("", '<div class="fieldgrid2">' +
+               '<div><label for="fEimFqdn">eIM FQDN <span style="color:var(--err)">*</span></label>' +
+               '<input type="text" id="fEimFqdn" placeholder="eIM FQDN"></div>' +
+               '<div><label for="fEimIdVal">eIM ID <span style="color:var(--err)">*</span></label>' +
+               '<input type="text" id="fEimIdVal" placeholder="eIM ID"></div></div>') +
+           formrow("Security Options", '<div class="fieldgrid2">' +
+               '<div><label for="fCounter">Counter Value</label>' +
+               '<input type="number" id="fCounter" value="0" min="0"></div>' +
+               '<div style="padding-bottom:7px">' + checkitem("", "", "Association Token", false, "fAssocToken") + "</div>" +
+               '<div><label for="fEuiccCiPKId">EUICC CI PKId</label>' +
+               '<input type="text" id="fEuiccCiPKId" class="mono" placeholder="EUICC CI PKId"></div>' +
+               '<div style="padding-bottom:7px">' + checkitem("", "", "Indirect Profile Download", false, "fIndirect") + "</div>" +
+               "</div>") +
+           formrow("eIM Public Key", dropzone("fPubKey")) +
+           formrow("TLS Certificate", dropzone("fTlsCert")) +
+           formrow("eIM Supported Protocols", '<div class="formchecks">' +
+               checkitem("eimProto", "eimInjectCoaps", "EIM_INJECT_COAPS") +
+               checkitem("eimProto", "eimRetrieveCoaps", "EIM_RETRIEVE_COAPS") +
+               checkitem("eimProto", "eimRetrieveHttps", "EIM_RETRIEVE_HTTPS") +
+               checkitem("eimProto", "eimInjectHttps", "EIM_INJECT_HTTPS") +
+               checkitem("eimProto", "eimProprietary", "EIM_PROPRIETARY") +
+               "</div>", true) +
+           formrow("", '<span class="hint">alternatively paste a complete hex DER ' +
+               'EimConfigurationData below (overrides the fields above)</span>' +
+               '<input type="text" id="fEimCfg" class="mono" ' +
+               'placeholder="hex DER encoded EimConfigurationData (optional)">' +
                '<button class="small" style="margin-top:6px" onclick="useOwnEimConfig(\'fEimCfg\')">' +
-               "use this eIM&#39;s configuration</button>", true);
+               "use this eIM&#39;s configuration</button>");
   case "deleteEim":
     return formrow("eimId", '<input type="text" id="fEimId" placeholder="eimId to delete">', true);
   case "listEim":
@@ -577,19 +707,64 @@ function renderTypeFields(typeKey) {
                "<option>prime256v1</option><option>brainpoolP256r1</option></select>") +
            formrow("Signature Public Key", '<input type="text" id="apPubKey" class="mono" ' +
                'placeholder="(unchanged) uncompressed EC point, hex">');
+  case "updateAppletV3":
+    return formrow("", '<div class="formchecks cols2" style="max-width:420px">' +
+               checkitem("", "", "Polling Parameters", true, "apV3Poll") +
+               checkitem("", "", "Fallback Settings", true, "apV3Fb") + "</div>") +
+           '<div id="apV3PollBox">' +
+           formrow("Polling Parameters", '<div class="formchecks cols2">' +
+               checkitem("", "", "Polling at MCC Change", false, "apPollMcc") +
+               checkitem("", "", "Polling at MNC Change", false, "apPollMnc") +
+               checkitem("", "", "Polling at Power On", false, "apPollPwr") +
+               checkitem("", "", "Polling at IMEI Change", false, "apPollImei") +
+               checkitem("", "", "Regular Polling Enabled", false, "apPollReg") + "</div>") +
+           formrow("", '<div class="fieldgrid2">' +
+               '<div><label for="apPwrOnCount">Polling Every Number of Power On</label>' +
+               '<input type="number" id="apPwrOnCount" min="0" placeholder="Enter Value"></div>' +
+               '<div><label for="apRetryMax">Maximum Polling Retry Number</label>' +
+               '<input type="number" id="apRetryMax" min="0" placeholder="Enter Value"></div>' +
+               '<div><label for="apPollPeriod">Polling Period (in hours)</label>' +
+               '<input type="number" id="apPollPeriod" min="0" placeholder="Enter Value"></div>' +
+               '<div><label for="apStatusCount">Polling Status Count</label>' +
+               '<input type="number" id="apStatusCount" min="0" placeholder="Enter Value"></div>' +
+               "</div>") +
+           formrow("Polling Local Interface", '<div class="radio-group">' +
+               radio("apPli", "disabled", "Disabled", "", true) +
+               radio("apPli", "stk", "STK Menu") +
+               radio("apPli", "apdu", "APDU") +
+               radio("apPli", "both", "APDU and STK Menu") + "</div>") +
+           "</div>" +
+           '<div id="apV3FbBox">' +
+           formrow("Fallback Settings", '<div class="formchecks cols2">' +
+               checkitem("", "", "Trigger Fallback When eIM Unreachable", false, "apFbTrig") +
+               checkitem("", "", "Trigger Rollback When eIM Unreachable", false, "apRbTrig") + "</div>") +
+           formrow("", '<div><label for="apNormalCount">Normal Service Status Count</label>' +
+               '<input type="number" id="apNormalCount" min="0" placeholder="Enter Value"></div>' +
+               '<div class="fieldgrid2" style="margin-top:8px">' +
+               '<div><label for="apFbCount">Limited Service Status Fallback Count</label>' +
+               '<input type="number" id="apFbCount" min="0" placeholder="Enter Value"></div>' +
+               '<div><label for="apRbCount">Limited Service Status Rollback Count</label>' +
+               '<input type="number" id="apRbCount" min="0" placeholder="Enter Value"></div></div>') +
+           formrow("Fallback Mechanism Type", '<div class="radio-group">' +
+               radio("apFbMech", "fallbackAttribute", "Fallback Attribute", "", true) +
+               radio("apFbMech", "roundRobin", "Round Robin") + "</div>") +
+           "</div>";
   }
   return "";
 }
 
+// Show/hide the Polling Parameters and Fallback Settings sections of the
+// "Update Applet V3 Configuration" form.
+function apV3Toggle() {
+  const pollBox = document.getElementById("apV3PollBox");
+  const fbBox = document.getElementById("apV3FbBox");
+  if (pollBox) pollBox.style.display = isChecked("apV3Poll") ? "" : "none";
+  if (fbBox) fbBox.style.display = isChecked("apV3Fb") ? "" : "none";
+}
+
 function renderDownloadFields(mode) {
   if (mode === "matchingId") {
-    return formrow("Download Method", '<div class="radio-group">' +
-               radio("dlMethod", "pool", 'Pick from a Pool <span class="info-dot" ' +
-                   'title="not supported by this eIM">i</span>', "", false, true) +
-               radio("dlMethod", "targeted", "Targeted Matching ID", "", true, false) +
-               radio("dlMethod", "cmp", "Get from a CMP", "", false, true) +
-               "</div>") +
-           formrow("Matching ID", '<input type="text" id="dlMatchingId" ' +
+    return formrow("Matching ID", '<input type="text" id="dlMatchingId" ' +
                'placeholder="Enter or paste matching ID">') +
            formrow("SM-DP+ Address", '<input type="text" id="dlSmdp" ' +
                'placeholder="Enter or paste SMDP+ address">', true);
@@ -656,9 +831,15 @@ function collectCurrent() {
     return { summary: "Delete " + iccid, op: { "delete": { iccid: iccid } } };
   }
   case "getEuiccData": {
-    const tagList = fieldValue("fTagList");
-    if (!isHex(tagList)) throw "Tag List must be a hex string";
-    return { summary: "Get eUICC Data", op: { edr: { tagList: tagList } } };
+    const tags = checkedValues("edrTag");
+    if (tags.length === 0) throw "select at least one Data List entry";
+    const edr = { tagList: tags.join("") };
+    const pkid = fieldValue("fCiPKId");
+    if (pkid) {
+      if (!isHex(pkid)) throw "EUICC CiPKId must be a hex string";
+      edr.euiccCiPKId = pkid.toUpperCase();
+    }
+    return { summary: "Get eUICC Data", op: { edr: edr } };
   }
   case "listProfileInfo": {
     const params = {};
@@ -668,11 +849,8 @@ function collectCurrent() {
       if (!isHex(value)) throw "Criteria Value must be a hex string";
       params.searchCriteria = { [criteria]: value };
     }
-    const tagList = fieldValue("fTagList");
-    if (tagList) {
-      if (!isHex(tagList)) throw "Tag List must be a hex string";
-      params.tagList = tagList;
-    }
+    const tags = checkedValues("profileTag");
+    if (tags.length > 0) params.tagList = tags.join("");
     return { summary: "List Profile Info", op: { listProfileInfo: params } };
   }
   case "updateFallback": {
@@ -684,10 +862,34 @@ function collectCurrent() {
   }
   case "registerEim":
   case "updateEim": {
-    const cfg = fieldValue("fEimCfg");
-    if (!isHex(cfg)) throw "EimConfigurationData must be a hex string";
     const kind = typeKey === "registerEim" ? "addEim" : "updateEim";
-    return { summary: ORDER_TYPES[typeKey].label, op: { [kind]: { eimConfigurationData: cfg } } };
+    // a pasted hex DER EimConfigurationData overrides the structured fields
+    const rawCfg = fieldValue("fEimCfg");
+    if (rawCfg) {
+      if (!isHex(rawCfg)) throw "EimConfigurationData must be a hex string";
+      return { summary: ORDER_TYPES[typeKey].label,
+               op: { [kind]: { eimConfigurationData: rawCfg } } };
+    }
+    const eimIdValue = fieldValue("fEimIdVal");
+    if (!eimIdValue) throw "eIM ID is required";
+    const fqdn = fieldValue("fEimFqdn");
+    if (!fqdn) throw "eIM FQDN is required";
+    const protocols = checkedValues("eimProto");
+    if (protocols.length === 0) throw "select at least one eIM Supported Protocol";
+    const cfg = { eimId: eimIdValue, eimFqdn: fqdn, eimIdType: fieldValue("fEimIdType"),
+                  counterValue: parseInt(fieldValue("fCounter") || "0", 10),
+                  eimSupportedProtocols: protocols };
+    // -1 instructs the eUICC to calculate an association token
+    if (isChecked("fAssocToken")) cfg.associationToken = -1;
+    const pkid = fieldValue("fEuiccCiPKId");
+    if (pkid) {
+      if (!isHex(pkid)) throw "EUICC CI PKId must be a hex string";
+      cfg.euiccCiPKId = pkid.toUpperCase();
+    }
+    if (isChecked("fIndirect")) cfg.indirectProfileDownload = true;
+    if (uploadedFiles.fPubKey) cfg.eimPublicKey = uploadedFiles.fPubKey.content;
+    if (uploadedFiles.fTlsCert) cfg.tlsCertificate = uploadedFiles.fTlsCert.content;
+    return { summary: ORDER_TYPES[typeKey].label + " " + eimIdValue, op: { [kind]: cfg } };
   }
   case "deleteEim": {
     const eimIdValue = fieldValue("fEimId");
@@ -710,6 +912,53 @@ function collectCurrent() {
     }
     if (ops.length === 0) throw "set at least one applet parameter";
     return { summary: "Update Applet Parameters", op: ops };
+  }
+  case "updateAppletV3": {
+    const numField = (id, key, target) => {
+      const raw = fieldValue(id);
+      if (raw === "") return;
+      const value = parseInt(raw, 10);
+      if (isNaN(value) || value < 0) throw "invalid value in " + id.replace(/^ap/, "");
+      target[key] = value;
+    };
+    const usePolling = isChecked("apV3Poll");
+    const useFallback = isChecked("apV3Fb");
+    if (!usePolling && !useFallback)
+      throw "enable Polling Parameters and/or Fallback Settings";
+    // one writeDefaultProfileConfig operation of the custom IpaConfigRequest
+    // (applet V3), see asn1/sgp.32-1.2-Final_IPAe_configuration.asn
+    const data = {};
+    if (usePolling) {
+      const polling = {
+        pollingAtMCCChange: isChecked("apPollMcc"),
+        pollingAtMNCChange: isChecked("apPollMnc"),
+        pollingAtPowerOn: isChecked("apPollPwr"),
+        pollingAtImeiChange: isChecked("apPollImei"),
+        pollingAtRegularPeriod: isChecked("apPollReg"),
+      };
+      // "Polling Local Interface" maps to the device trigger flags
+      const pli = radioValue("apPli");
+      polling.pollingAtDeviceTrigViaApdu = pli === "apdu" || pli === "both";
+      polling.pollingAtDeviceTrigViaStk = pli === "stk" || pli === "both";
+      numField("apPwrOnCount", "pollingAfterPowerOnCount", polling);
+      numField("apRetryMax", "pollingInterval", polling);
+      numField("apPollPeriod", "regularPollingPeriod", polling);
+      numField("apStatusCount", "pollingAfterStatusCountAtPowerToPLI", polling);
+      data.pollingConfig = polling;
+    }
+    if (useFallback) {
+      const resilience = {
+        triggerFallbackUnreachableEim: isChecked("apFbTrig"),
+        triggerRollbackUnreachableEim: isChecked("apRbTrig"),
+        fallbackMechanismType: radioValue("apFbMech") || "fallbackAttribute",
+      };
+      numField("apNormalCount", "ignoreNSEDuringMonitoring", resilience);
+      numField("apFbCount", "fallbackAfterStatusCount", resilience);
+      numField("apRbCount", "rollbackAfterStatusCount", resilience);
+      data.resilienceConfig = resilience;
+    }
+    return { summary: "Update Applet V3 Configuration",
+             op: { writeDefaultProfileConfig: data } };
   }
   }
   throw "unknown order type";
@@ -843,7 +1092,7 @@ function renderOrdersPage(eid) {
   refreshOrders();
 }
 
-const FACILITIES = ["psmo", "eco", "download", "edr", "euicc"];
+const FACILITIES = ["psmo", "eco", "download", "edr", "euicc", "ipaconfig"];
 const expanded = new Set();
 
 function statusBadge(order) {

@@ -82,6 +82,11 @@ constexpr uint32_t ProfileDownloadTriggerRequest = 0xBF54; // [84]
 constexpr uint32_t ProfileDownloadTriggerResult = 0xBF54;  // [84]
 constexpr uint32_t AddInitialEimRequest = 0xBF57;     // [87]
 
+// custom data objects (IPAe applet configuration, see
+// asn1/sgp.32-1.2-Final_IPAe_configuration.asn)
+constexpr uint32_t IpaConfigRequest = 0xEA; // [PRIVATE 10]
+constexpr uint32_t IpaConfigResult = 0xEA;  // [PRIVATE 10]
+
 // SGP.22 data objects (also used within SGP.32 messages)
 constexpr uint32_t EUICCInfo1 = 0xBF20;             // [32]
 constexpr uint32_t PrepareDownloadResponse = 0xBF21; // [33]

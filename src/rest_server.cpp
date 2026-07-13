@@ -25,7 +25,7 @@ namespace {
 
 using Json = nlohmann::json;
 
-const std::set<std::string> FACILITIES = {"download", "psmo", "eco", "edr", "euicc"};
+const std::set<std::string> FACILITIES = {"download", "psmo", "eco", "edr", "euicc", "ipaconfig"};
 
 bool valid_facility(const std::string &facility)
 {

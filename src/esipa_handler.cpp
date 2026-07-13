@@ -594,6 +594,30 @@ HandlerResult handle_getEimPackage(const std::string &pid, const Tlv &request)
                 response_alternative = package_error("badEdr");
             else
                 response_alternative = *data_request;
+        } else if (work->facility == "ipaconfig") {
+            // custom IPAe applet configuration (see the ipaConfigRequest
+            // alternative of the GetEimPackageResponse in
+            // asn1/sgp.32-1.2-Final_IPAe_configuration.asn)
+            Bytes transaction_id = random_bytes(16);
+            db::work_bind(pid, binary_to_hex(transaction_id));
+            std::optional<Tlv> request_signed =
+                rest_utils::ipaconfig_order_to_ipaConfigRequestSigned(work->order,
+                                                                      eid_value.value,
+                                                                      transaction_id);
+            if (!request_signed) {
+                response_alternative = package_error("badIpaConfig");
+            } else {
+                // The eimSignature follows the EuiccPackageRequest convention
+                // (signature over the signed part concatenated with the
+                // associationToken IE).
+                Bytes signature =
+                    crypto::sign_euiccPackageSigned(request_signed->encode(), eid_hex);
+                // IpaConfigRequest ::= [PRIVATE 10] SEQUENCE {
+                //   ipaConfigRequestSigned, eimSignature '5F37' }
+                response_alternative = Tlv::make(
+                    tag::IpaConfigRequest,
+                    std::vector<Tlv>{*request_signed, Tlv::make(tag::APP_SIGNATURE, signature)});
+            }
         } else {
             response_alternative = package_error("badOrder");
         }
@@ -745,6 +769,17 @@ HandlerResult handle_provideEimPackageResult(const std::string &pid, const Tlv &
         }
         Json outcome = rest_utils::ipaEuiccDataResponse_to_outcome(data_alternative);
         db::work_finish(pid, outcome, binary_to_hex(request.encode()));
+    } else if (alternative.tag == tag::IpaConfigResult) {
+        // Result of a custom IPAe applet configuration request (ipaconfig
+        // facility), see the IpaConfigResult definition in
+        // asn1/sgp.32-1.2-Final_IPAe_configuration.asn.
+        std::string transaction_id_hex =
+            rest_utils::transactionId_from_ipaConfigResult(alternative);
+        db::WorkItem work = must_pickup(pid, transaction_id_hex);
+        db::device_touch(work.eid_value, "IPA CONFIG RESULT");
+        Json outcome = rest_utils::ipaConfigResult_to_outcome(alternative);
+        if (!db::work_finish(pid, outcome, binary_to_hex(request.encode())))
+            throw HandlerError("cannot finish work item");
     } else if (alternative.tag == tag::ProfileDownloadTriggerResult) {
         // The profileDownloadTriggerResult is sent by the IPAd in case a
         // profile was downloaded directly from an RSP server, bypassing the

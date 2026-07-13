@@ -127,6 +127,75 @@ static void test_eco_order()
     CHECK_EQ(binary_to_hex(ecos[3].encode()), "AB00");
 }
 
+// Register eIM / Update eIM with structured EimConfigurationData members
+// (the format submitted by the web UI form).
+static void test_structured_eco_order()
+{
+    Bytes eid = hex_to_binary(EID_HEX);
+    Bytes transaction_id = hex_to_binary("A0A1A2A3");
+    // minimal fake SubjectPublicKeyInfo: SEQUENCE { SEQUENCE { OID 1.2 },
+    // BIT STRING }
+    const std::string spki_hex = "3009300306012A030200FF";
+    Json order = Json::parse(R"({"eco": [{"addEim": {
+        "eimId": "myEim",
+        "eimFqdn": "eim.example.com",
+        "eimIdType": "fqdn",
+        "counterValue": 0,
+        "associationToken": -1,
+        "eimPublicKey": ")" + spki_hex + R"(",
+        "eimSupportedProtocols": ["eimRetrieveHttps", "eimInjectHttps"],
+        "euiccCiPKId": "F54172BDF98A95D65CBEB88A38A1C11D800A85C3",
+        "indirectProfileDownload": true
+    }}]})");
+    std::optional<Tlv> package = rest_utils::eco_order_to_euiccPackageSigned(order, eid,
+                                                                             transaction_id);
+    CHECK(package.has_value());
+    Tlv eco = package->get(tag::CTX_C1).children().at(0);
+    CHECK_EQ(eco.tag, tag::CTX_C8); // addEim
+    Tlv cfg(tag::SEQUENCE, eco.value);
+    CHECK_EQ(cfg.get(tag::CTX_0).as_string(), "myEim");
+    CHECK_EQ(cfg.get(tag::CTX_1).as_string(), "eim.example.com");
+    CHECK_EQ(cfg.get(tag::CTX_2).as_integer(), 2);  // eimIdTypeFqdn
+    CHECK_EQ(cfg.get(tag::CTX_3).as_integer(), 0);  // counterValue
+    CHECK_EQ(cfg.get(tag::CTX_4).as_integer(), -1); // associationToken
+    // eimPublicKeyData [5]: explicit wrapper around eimPublicKey [0]
+    CHECK_EQ(binary_to_hex(cfg.get(tag::CTX_C5).encode()), "A50BA009300306012A030200FF");
+    // eimSupportedProtocol [7]: bits 0 (retrieveHttps) and 2 (injectHttps)
+    CHECK_EQ(binary_to_hex(cfg.get(tag::CTX_7).encode()), "870205A0");
+    CHECK_EQ(binary_to_hex(cfg.get(tag::CTX_8).value),
+             "F54172BDF98A95D65CBEB88A38A1C11D800A85C3");
+    CHECK(cfg.find(tag::CTX_9).has_value()); // indirectProfileDownload NULL
+
+    // a PEM certificate lands in the eimCertificate [1] alternative
+    const std::string cert_hex = "300E300306012A300306012A030200FF";
+    std::string pem = "-----BEGIN CERTIFICATE-----\n" +
+                      base64_encode(hex_to_binary(cert_hex)) +
+                      "\n-----END CERTIFICATE-----\n";
+    Json pem_order = Json{{"eco", Json::array({Json{{"updateEim",
+        Json{{"eimId", "myEim"}, {"tlsCertificate", pem}}}}})}};
+    package = rest_utils::eco_order_to_euiccPackageSigned(pem_order, eid, transaction_id);
+    CHECK(package.has_value());
+    Tlv update = package->get(tag::CTX_C1).children().at(0);
+    CHECK_EQ(update.tag, tag::CTX_C10); // updateEim
+    Tlv tls = Tlv(tag::SEQUENCE, update.value).get(tag::CTX_C6);
+    CHECK_EQ(binary_to_hex(tls.encode()), "A610A10E300306012A300306012A030200FF");
+
+    // malformed structured orders are rejected
+    CHECK(!rest_utils::eco_order_to_euiccPackageSigned(
+               Json::parse(R"({"eco": [{"addEim": {"eimFqdn": "no.eim.id"}}]})"), eid,
+               transaction_id)
+               .has_value());
+    CHECK(!rest_utils::eco_order_to_euiccPackageSigned(
+               Json::parse(R"({"eco": [{"addEim": {"eimId": "x", "eimIdType": "bad"}}]})"), eid,
+               transaction_id)
+               .has_value());
+    CHECK(!rest_utils::eco_order_to_euiccPackageSigned(
+               Json::parse(
+                   R"({"eco": [{"addEim": {"eimId": "x", "eimSupportedProtocols": ["bad"]}}]})"),
+               eid, transaction_id)
+               .has_value());
+}
+
 static void test_edr_order()
 {
     Json order = Json::parse(R"({"edr": {"tagList": "BF20BF22"}})");
@@ -134,6 +203,116 @@ static void test_edr_order()
     CHECK(request.has_value());
     CHECK_EQ(binary_to_hex(request->encode()), "BF52065C04BF20BF22");
     CHECK(!rest_utils::edr_order_to_ipaEuiccDataRequest(Json::parse(R"({"edr": {}})")).has_value());
+
+    // with the optional euiccCiPKId (SubjectKeyIdentifier, native '04' tag)
+    Json pkid_order = Json::parse(R"({"edr": {"tagList": "BF22",
+        "euiccCiPKId": "F54172BDF98A95D65CBEB88A38A1C11D800A85C3"}})");
+    request = rest_utils::edr_order_to_ipaEuiccDataRequest(pkid_order);
+    CHECK(request.has_value());
+    CHECK_EQ(binary_to_hex(request->encode()),
+             "BF521A5C02BF220414F54172BDF98A95D65CBEB88A38A1C11D800A85C3");
+    CHECK(!rest_utils::edr_order_to_ipaEuiccDataRequest(
+               Json::parse(R"({"edr": {"tagList": "BF22", "euiccCiPKId": "XY"}})"))
+               .has_value());
+    CHECK(!rest_utils::edr_order_to_ipaEuiccDataRequest(
+               Json::parse(R"({"edr": {"tagList": "BF22", "bogus": 1}})"))
+               .has_value());
+}
+
+// Custom IPAe applet configuration orders (ipaconfig facility).
+static void test_ipaconfig_order()
+{
+    Bytes eid = hex_to_binary(EID_HEX);
+    Bytes transaction_id = hex_to_binary("00112233445566778899AABBCCDDEEFF");
+    Json order = Json::parse(R"({"ipaconfig": [
+        {"writeDefaultProfileConfig": {
+            "pollingConfig": {
+                "pollingAtPowerOn": true, "pollingAtMCCChange": false,
+                "pollingAtDeviceTrigViaApdu": true,
+                "regularPollingPeriod": 24, "pollingAfterPowerOnCount": 3
+            },
+            "resilienceConfig": {
+                "triggerFallbackUnreachableEim": true,
+                "fallbackMechanismType": "roundRobin",
+                "ignoreNSEDuringMonitoring": 5,
+                "fallbackAfterStatusCount": 10
+            }
+        }}
+    ]})");
+    std::optional<Tlv> request =
+        rest_utils::ipaconfig_order_to_ipaConfigRequestSigned(order, eid, transaction_id);
+    CHECK(request.has_value());
+    CHECK_EQ(request->tag, tag::SEQUENCE);
+    CHECK_EQ(request->get(tag::CTX_0).as_string(), config().eim_id);
+    CHECK_EQ(binary_to_hex(request->get(tag::APP_ICCID).value), EID_HEX);
+    CHECK_EQ(binary_to_hex(request->get(tag::CTX_2).value),
+             "00112233445566778899AABBCCDDEEFF");
+
+    // writeOperationList [1] with a single writeDefaultProfileConfig [4]
+    std::vector<Tlv> operations = request->get(tag::CTX_C1).children();
+    CHECK_EQ(operations.size(), static_cast<size_t>(1));
+    CHECK_EQ(operations[0].tag, tag::CTX_C4);
+    // pollingConfig [0]: pollingType 'F0' flags + 'D1'/'D5' counters
+    Tlv polling = operations[0].get(tag::CTX_C0);
+    Tlv polling_type = polling.get(0xF0);
+    CHECK_EQ(binary_to_hex(polling_type.get(tag::CTX_1).value), "FF"); // pollingAtPowerOn
+    CHECK_EQ(binary_to_hex(polling_type.get(tag::CTX_2).value), "00"); // pollingAtMCCChange
+    CHECK_EQ(binary_to_hex(polling_type.get(tag::CTX_7).value), "FF"); // deviceTrigViaApdu
+    CHECK_EQ(binary_to_hex(polling.get(0xD1).value), "0018"); // regularPollingPeriod 24
+    CHECK_EQ(binary_to_hex(polling.get(0xD5).value), "0003"); // pollingAfterPowerOnCount
+    // resilienceConfig [1]: 'D8' counter + ResilienceBehavior 'FA'
+    Tlv resilience = operations[0].get(tag::CTX_C1);
+    CHECK_EQ(binary_to_hex(resilience.get(0xD8).value), "000A");
+    Tlv behavior = resilience.get(0xFA);
+    CHECK_EQ(binary_to_hex(behavior.get(tag::CTX_1).value), "FF"); // triggerFallback
+    CHECK_EQ(binary_to_hex(behavior.get(tag::CTX_3).value), "01"); // roundRobin
+    CHECK_EQ(binary_to_hex(behavior.get(tag::CTX_4).value), "05"); // ignoreNSE
+
+    // read operations travel in the readOperationList [0]
+    Json read_order = Json::parse(
+        R"({"ipaconfig": [{"readIpaConfig": {}}, {"readDefaultProfileConfig": {}}]})");
+    request = rest_utils::ipaconfig_order_to_ipaConfigRequestSigned(read_order, eid,
+                                                                    transaction_id);
+    CHECK(request.has_value());
+    std::vector<Tlv> read_operations = request->get(tag::CTX_C0).children();
+    CHECK_EQ(read_operations.size(), static_cast<size_t>(2));
+    CHECK_EQ(binary_to_hex(read_operations[0].encode()), "A100");
+    CHECK_EQ(binary_to_hex(read_operations[1].encode()), "A300");
+
+    // read and write operations cannot be mixed in one request
+    CHECK(!rest_utils::ipaconfig_order_to_ipaConfigRequestSigned(
+               Json::parse(R"({"ipaconfig": [{"readIpaConfig": {}},
+                               {"writeIpaConfig": {"connectionRetries": 3}}]})"),
+               eid, transaction_id)
+               .has_value());
+    CHECK(!rest_utils::ipaconfig_order_to_ipaConfigRequestSigned(
+               Json::parse(R"({"ipaconfig": [{"bogus": {}}]})"), eid, transaction_id)
+               .has_value());
+
+    // IpaConfigResult: success with a writeDefaultProfileConfigResult
+    // carrying the merged configuration
+    Tlv merged_type = Tlv::make(0xF0, std::vector<Tlv>{Tlv(tag::CTX_1, Bytes{0xFF})});
+    Tlv merged_polling = Tlv::make(tag::CTX_C0,
+                                   std::vector<Tlv>{merged_type, Tlv(0xD5, Bytes{0x00, 0x03})});
+    Tlv merged_data = Tlv::make(tag::CTX_C0, std::vector<Tlv>{merged_polling});
+    Tlv result_data = Tlv::make(tag::CTX_C4, std::vector<Tlv>{merged_data});
+    Tlv result_list = Tlv::make(tag::SEQUENCE, std::vector<Tlv>{result_data});
+    Tlv success = Tlv::make(tag::CTX_C0,
+                            std::vector<Tlv>{Tlv(tag::CTX_0, transaction_id), result_list});
+    Tlv result = Tlv::make(tag::IpaConfigResult, std::vector<Tlv>{success});
+    CHECK_EQ(rest_utils::transactionId_from_ipaConfigResult(result),
+             "00112233445566778899AABBCCDDEEFF");
+    CHECK_EQ(rest_utils::ipaConfigResult_to_outcome(result).dump(),
+             R"([{"writeDefaultProfileConfigResult":{"config":{"pollingConfig":{"pollingAfterPowerOnCount":3,"pollingAtPowerOn":true}},"result":"ok"}}])");
+
+    // ...and an error result
+    Tlv error = Tlv::make(
+        tag::IpaConfigResult,
+        std::vector<Tlv>{Tlv::make(tag::CTX_C1,
+                                   std::vector<Tlv>{Tlv::make_integer(tag::INTEGER, 2)})});
+    CHECK_EQ(rest_utils::transactionId_from_ipaConfigResult(error), "");
+    CHECK_EQ(rest_utils::ipaConfigResult_to_outcome(error).dump(),
+             R"([{"ipaConfigError":"eimSignatureInvalid"}])");
 }
 
 static void test_outcomes()
@@ -247,7 +426,9 @@ int main()
 
     test_psmo_order();
     test_eco_order();
+    test_structured_eco_order();
     test_edr_order();
+    test_ipaconfig_order();
     test_outcomes();
     test_applet_parameter_orders();
 

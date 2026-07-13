@@ -523,6 +523,137 @@ const FieldSpec F_ProfileDownloadTriggerResult[] = {
 const TypeSpec T_ProfileDownloadTriggerResult{"ProfileDownloadTriggerResult", Kind::Sequence,
                                               FIELDS(F_ProfileDownloadTriggerResult)};
 
+// -- IpaConfigResult ('EA', custom IPAe applet configuration) --
+
+const NamedValue V_IpaConfigResultErrorCode[] = {
+    {1, "eimNotFound"}, {2, "eimSignatureInvalid"}, {3, "invalidEid"}, {104, "ecallActive"},
+    {127, "undefinedError"}};
+const TypeSpec T_IpaConfigResultErrorCode{"IpaConfigResultErrorCode", Kind::Integer,
+                                          VALUES(V_IpaConfigResultErrorCode)};
+
+const NamedValue V_IpaConfigDataErrorCode[] = {{127, "undefinedError"}};
+const TypeSpec T_IpaConfigDataErrorCode{"errorCode", Kind::Integer,
+                                        VALUES(V_IpaConfigDataErrorCode)};
+
+const NamedValue V_IpaProfileConfigErrorCode[] = {
+    {1, "iccidOrAidNotFound"}, {127, "undefinedError"}};
+const TypeSpec T_IpaProfileConfigErrorCode{"errorCode", Kind::Integer,
+                                           VALUES(V_IpaProfileConfigErrorCode)};
+
+const FieldSpec F_ReasonForPollingType[] = {
+    {0x81, "pollingAtPowerOn", &T_Bool},
+    {0x82, "pollingAtMCCChange", &T_Bool},
+    {0x83, "pollingAtMNCChange", &T_Bool},
+    {0x84, "pollingAtImeiChange", &T_Bool},
+    {0x85, "pollingAtRegularPeriod", &T_Bool},
+    {0x86, "pollingAtFallback", &T_Bool},
+    {0x87, "pollingAtDeviceTrigViaApdu", &T_Bool},
+    {0x88, "pollingAtDeviceTrigViaStk", &T_Bool},
+    {0x89, "pollingAtRemoteTrig", &T_Bool},
+};
+const TypeSpec T_ReasonForPollingType{"ReasonForPollingType", Kind::Sequence,
+                                      FIELDS(F_ReasonForPollingType)};
+
+const FieldSpec F_PollingConfigData[] = {
+    {0xF0, "pollingType", &T_ReasonForPollingType},
+    {0xD1, "regularPollingPeriod", &T_Octet},
+    {0xD2, "pollingInterval", &T_Octet},
+    {0xD3, "pollingAfterStatusCountAtPowerToPLI", &T_Octet},
+    {0xD4, "pollingAfterStatusCountAtPowerOn", &T_Octet},
+    {0xD5, "pollingAfterPowerOnCount", &T_Octet},
+    {0xD6, "pollingAfterStatusCountAtMccChange", &T_Octet},
+    {0xD7, "pollingAfterStatusCountAtMncChange", &T_Octet},
+};
+const TypeSpec T_PollingConfigData{"PollingConfigData", Kind::Sequence,
+                                   FIELDS(F_PollingConfigData)};
+
+const FieldSpec F_ResilienceBehavior[] = {
+    {0x81, "triggerFallbackUnreachableEim", &T_Bool},
+    {0x82, "triggerRollbackUnreachableEim", &T_Bool},
+    {0x83, "fallbackMechanismType", &T_Octet},
+    {0x84, "ignoreNSEDuringMonitoring", &T_Octet},
+};
+const TypeSpec T_ResilienceBehavior{"ResilienceBehavior", Kind::Sequence,
+                                    FIELDS(F_ResilienceBehavior)};
+
+const FieldSpec F_ResilienceConfigData[] = {
+    {0xD8, "fallbackAfterStatusCount", &T_Octet},
+    {0xD9, "rollbackAfterStatusCount", &T_Octet},
+    {0xFA, "resilienceBehavior", &T_ResilienceBehavior},
+};
+const TypeSpec T_ResilienceConfigData{"ResilienceConfigData", Kind::Sequence,
+                                      FIELDS(F_ResilienceConfigData)};
+
+const FieldSpec F_IpaConfigurationData[] = {
+    {0xC1, "connectionRetries", &T_Octet},
+    {0xC2, "smartRetryDelay", &T_Octet},
+};
+const TypeSpec T_IpaConfigurationData{"IpaConfigurationData", Kind::Sequence,
+                                      FIELDS(F_IpaConfigurationData)};
+
+const FieldSpec F_IpaProfileConfigData[] = {
+    {0xA0, "pollingConfig", &T_PollingConfigData},
+    {0xA1, "resilienceConfig", &T_ResilienceConfigData},
+};
+const TypeSpec T_IpaProfileConfigData{"IpaProfileConfigData", Kind::Sequence,
+                                      FIELDS(F_IpaProfileConfigData)};
+
+const FieldSpec F_RWIpaConfigResult[] = {
+    {0xA0, "ipaConfigurationData", &T_IpaConfigurationData},
+    {0x81, "errorCode", &T_IpaConfigDataErrorCode},
+};
+const TypeSpec T_RWIpaConfigResult{"Read/WriteIpaConfigResult", Kind::Choice,
+                                   FIELDS(F_RWIpaConfigResult)};
+
+const FieldSpec F_ProfileConfigResult[] = {
+    {0xA0, "profileConfigData", &T_IpaProfileConfigData},
+    {0x81, "errorCode", &T_IpaProfileConfigErrorCode},
+};
+const TypeSpec T_ProfileConfigResult{"ProfileConfigResult", Kind::Choice,
+                                     FIELDS(F_ProfileConfigResult)};
+
+const FieldSpec F_DeleteSpecificProfileConfigResult[] = {
+    {0x80, "ok", &T_Null},
+    {0x81, "errorCode", &T_IpaProfileConfigErrorCode},
+};
+const TypeSpec T_DeleteSpecificProfileConfigResult{"DeleteSpecificProfileConfigResult",
+                                                   Kind::Choice,
+                                                   FIELDS(F_DeleteSpecificProfileConfigResult)};
+
+const FieldSpec F_IpaConfigResultData[] = {
+    {0xA1, "readIpaConfigResult", &T_RWIpaConfigResult},
+    {0xA2, "writeIpaConfigResult", &T_RWIpaConfigResult},
+    {0xA3, "readDefaultProfileConfigResult", &T_ProfileConfigResult},
+    {0xA4, "writeDefaultProfileConfigResult", &T_ProfileConfigResult},
+    {0xA5, "readSpecificProfileConfig", &T_ProfileConfigResult},
+    {0xA6, "addOrUpdateSpecificProfileConfig", &T_ProfileConfigResult},
+    {0xA7, "deleteSpecificProfileConfig", &T_DeleteSpecificProfileConfigResult},
+};
+const TypeSpec T_IpaConfigResultData{"IpaConfigResultData", Kind::Choice,
+                                     FIELDS(F_IpaConfigResultData)};
+const TypeSpec T_IpaConfigResultDataList{"SEQUENCE OF IpaConfigResultData", Kind::SequenceOf,
+                                         nullptr, 0, &T_IpaConfigResultData};
+
+const FieldSpec F_IpaConfigSuccessResult[] = {
+    {0x80, "eimTransactionId", &T_TransactionId},
+    {0x30, "ipaConfigResultDataList", &T_IpaConfigResultDataList},
+};
+const TypeSpec T_IpaConfigSuccessResult{"IpaConfigSuccessResult", Kind::Sequence,
+                                        FIELDS(F_IpaConfigSuccessResult)};
+
+const FieldSpec F_IpaConfigErrorResult[] = {
+    {0x80, "eimTransactionId", &T_TransactionId},
+    {0x02, "errorCode", &T_IpaConfigResultErrorCode},
+};
+const TypeSpec T_IpaConfigErrorResult{"IpaConfigErrorResult", Kind::Sequence,
+                                      FIELDS(F_IpaConfigErrorResult)};
+
+const FieldSpec F_IpaConfigResult[] = {
+    {0xA0, "ipaConfigSuccessResult", &T_IpaConfigSuccessResult},
+    {0xA1, "ipaConfigErrorResult", &T_IpaConfigErrorResult},
+};
+const TypeSpec T_IpaConfigResult{"IpaConfigResult", Kind::Choice, FIELDS(F_IpaConfigResult)};
+
 // -- ePRAndNotifications (part of ProvideEimPackageResult) --
 
 const FieldSpec F_EPRAndNotifications[] = {
@@ -540,6 +671,7 @@ const FieldSpec F_ProvideEimPackageResult[] = {
     {0xBF52, "ipaEuiccDataResponse", &T_IpaEuiccDataResponse},
     {0xBF54, "profileDownloadTriggerResult", &T_ProfileDownloadTriggerResult},
     {0x02, "eimPackageError", &T_EimPackageError},
+    {0xEA, "ipaConfigResult", &T_IpaConfigResult},
 };
 const TypeSpec T_ProvideEimPackageResult{"ProvideEimPackageResult", Kind::Choice,
                                          FIELDS(F_ProvideEimPackageResult)};
@@ -558,6 +690,7 @@ const FieldSpec F_HandleNotificationEsipa[] = {
     {0xBF52, "ipaEuiccDataResponse", &T_IpaEuiccDataResponse},
     {0xBF54, "profileDownloadTriggerResult", &T_ProfileDownloadTriggerResult},
     {0x02, "eimPackageError", &T_EimPackageError},
+    {0xEA, "ipaConfigResult", &T_IpaConfigResult},
 };
 const TypeSpec T_HandleNotificationEsipa{"HandleNotificationEsipa", Kind::Choice,
                                          FIELDS(F_HandleNotificationEsipa)};

@@ -7,13 +7,15 @@ trigger profile downloads and offers full access to all PSMOs and eCOs that are 
 ### Facilities
 
 The REST API is divided up into so called "facilities". The `facility` identifier is the first path element of the HTTP
-URL. There are four facilities defined:
+URL. The following facilities are defined:
 
 * `download`: management of profile downloads
 * `psmo`: Profile State Management Operations (PSMO)
 * `eco`: Eim Configuration Operations (eCO)
 * `edr`: eUICC data request (see also GSMA SGP.32, section 2.11.1.2)
 * `euicc`: eim-local eUICC configuration Operations
+* `ipaconfig`: custom IPAe applet configuration requests (applet V3, see the `IpaConfigRequest` definition in
+`asn1/sgp.32-1.2-Final_IPAe_configuration.asn`)
 
 The purpose of the facilities is to provide separation at URL level. This allows for easier filtering to restrict
 access for specific REST API users.
@@ -53,6 +55,36 @@ Example: Rest `resource` that orders to trigger a profile download
 ```
 { "eidValue" : "89882119900000000000000000000005", "order" : {"activationCode" : "1$rsp.example.com$EXAMPLE"}}'
 ```
+
+Some noteworthy order formats:
+
+* An `edr` order takes a `tagList` (hex) and optionally the `euiccCiPKId` (hex SubjectKeyIdentifier) that selects the
+CI public key the eUICC shall use for signature creation:
+`{"edr": {"tagList": "BF2288A9A5A6", "euiccCiPKId": "F54172..."}}`
+
+* An `addEim`/`updateEim` eCO accepts the `EimConfigurationData` either as a complete hex DER blob
+(`{"addEim": {"eimConfigurationData": "30..."}}`) or as structured members which the eIM assembles into the DER
+encoding: `eimId` (mandatory), `eimFqdn`, `eimIdType` (`oid`/`fqdn`/`proprietary`), `counterValue`,
+`associationToken` (-1 instructs the eUICC to calculate one), `eimPublicKey` and `tlsCertificate` (PEM text or hex
+DER; a SubjectPublicKeyInfo or an X.509 certificate), `eimSupportedProtocols` (list of `eimRetrieveHttps`,
+`eimRetrieveCoaps`, `eimInjectHttps`, `eimInjectCoaps`, `eimProprietary`), `euiccCiPKId` (hex) and
+`indirectProfileDownload` (boolean).
+
+* An `ipaconfig` order carries a list of read *or* write operations (the two cannot be mixed within one request)
+of the custom `IpaConfigRequest`: `readIpaConfig`, `readDefaultProfileConfig`, `readSpecificProfileConfig`,
+`writeIpaConfig`, `writeDefaultProfileConfig`, `addOrUpdateSpecificProfileConfig`, `deleteSpecificProfileConfig`.
+Example (the "Update Applet V3 Configuration" order of the web UI):
+```
+{"ipaconfig": [{"writeDefaultProfileConfig": {
+    "pollingConfig": {"pollingAtPowerOn": true, "pollingAtMCCChange": false, "regularPollingPeriod": 24,
+                      "pollingAfterPowerOnCount": 3, "pollingAtDeviceTrigViaApdu": true},
+    "resilienceConfig": {"triggerFallbackUnreachableEim": true, "fallbackMechanismType": "fallbackAttribute",
+                         "ignoreNSEDuringMonitoring": 5, "fallbackAfterStatusCount": 10}}}]}
+```
+The member names follow the ASN.1 field names of `PollingConfigData`/`ResilienceConfigData` (the
+`ResilienceBehavior` members are given flattened inside `resilienceConfig`). The eIM signs the request with its
+eIM key and delivers it to the IPA as the `ipaConfigRequest` alternative of the `GetEimPackageResponse`; the
+result (`ipaConfigResult` of the `ProvideEimPackageResult`) is reported as the order outcome.
 
 #### Monitoring Orders
 

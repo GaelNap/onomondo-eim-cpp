@@ -4,6 +4,10 @@
 
 #include "rest_utils.hpp"
 
+#include <algorithm>
+#include <cctype>
+#include <sstream>
+
 #include "config.hpp"
 #include "db.hpp"
 #include "esipa_tags.hpp"
@@ -164,27 +168,240 @@ std::optional<Tlv> psmo_to_asn_configureAutoEnable(const Json &psmo)
     return Tlv::make(tag::CTX_C7, children);
 }
 
+// Decode key material given either as PEM text ("-----BEGIN ...") or as a
+// hex string into raw DER. Returns std::nullopt on malformed input.
+std::optional<Bytes> key_material_to_der(const std::string &text)
+{
+    if (text.find("-----BEGIN") != std::string::npos) {
+        std::istringstream stream(text);
+        std::string line, b64;
+        bool inside = false;
+        while (std::getline(stream, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+                line.pop_back();
+            if (line.rfind("-----BEGIN", 0) == 0) {
+                inside = true;
+                continue;
+            }
+            if (line.rfind("-----END", 0) == 0)
+                break;
+            if (inside)
+                b64 += line;
+        }
+        try {
+            return base64_decode(b64);
+        } catch (const std::exception &) {
+            return std::nullopt;
+        }
+    }
+    std::string hex = text;
+    hex.erase(std::remove_if(hex.begin(), hex.end(),
+                             [](unsigned char c) { return std::isspace(c); }),
+              hex.end());
+    try {
+        return hex_to_binary(hex);
+    } catch (const std::exception &) {
+        return std::nullopt;
+    }
+}
+
+// Build the eimPublicKeyData [5] / trustedPublicKeyDataTls [6] member of an
+// EimConfigurationData: an explicitly tagged CHOICE around eimPublicKey [0]
+// (SubjectPublicKeyInfo) or eimCertificate [1] (X.509 Certificate), both
+// implicitly re-tagged SEQUENCEs. The key material is given as PEM or hex
+// DER; a SubjectPublicKeyInfo (SEQUENCE { AlgorithmIdentifier, BIT STRING })
+// is told apart from a Certificate by its structure.
+std::optional<Tlv> key_data_to_asn(uint32_t wrapper_tag, const Json &value)
+{
+    if (!value.is_string())
+        return std::nullopt;
+    std::optional<Bytes> der = key_material_to_der(value.get<std::string>());
+    if (!der)
+        return std::nullopt;
+    try {
+        Tlv parsed = Tlv::parse_all(*der);
+        if (parsed.tag != tag::SEQUENCE)
+            return std::nullopt;
+        std::vector<Tlv> children = parsed.children();
+        bool is_spki = children.size() == 2 && children[0].tag == tag::SEQUENCE &&
+                       children[1].tag == tag::BIT_STRING;
+        Tlv alternative(is_spki ? tag::CTX_C0 : tag::CTX_C1, parsed.value);
+        return Tlv::make(wrapper_tag, std::vector<Tlv>{alternative});
+    } catch (const std::exception &) {
+        return std::nullopt;
+    }
+}
+
+// DER encode a named BIT STRING from the set bit numbers (X.680 style: bit 0
+// = MSB of the first content octet, trailing zero bits truncated).
+Tlv make_bitstring(uint32_t tag_value, const std::vector<unsigned> &set_bits)
+{
+    if (set_bits.empty())
+        return Tlv(tag_value, Bytes{0x00});
+    unsigned highest = *std::max_element(set_bits.begin(), set_bits.end());
+    Bytes content(2 + highest / 8, 0);
+    content[0] = static_cast<uint8_t>(7 - highest % 8); // unused bits in the last octet
+    for (unsigned bit : set_bits)
+        content[1 + bit / 8] |= 0x80 >> (bit % 8);
+    return Tlv(tag_value, content);
+}
+
+// EimSupportedProtocol ::= BIT STRING { eimRetrieveHttps(0),
+// eimRetrieveCoaps(1), eimInjectHttps(2), eimInjectCoaps(3),
+// eimProprietary(4) }
+std::optional<Tlv> supported_protocols_to_asn(const Json &protocols)
+{
+    static const std::initializer_list<std::pair<const char *, unsigned>> names = {
+        {"eimRetrieveHttps", 0}, {"eimRetrieveCoaps", 1}, {"eimInjectHttps", 2},
+        {"eimInjectCoaps", 3},   {"eimProprietary", 4},
+    };
+    if (!protocols.is_array())
+        return std::nullopt;
+    std::vector<unsigned> bits;
+    for (const Json &entry : protocols) {
+        if (!entry.is_string())
+            return std::nullopt;
+        bool found = false;
+        for (const auto &[name, bit] : names) {
+            if (entry.get<std::string>() == name) {
+                bits.push_back(bit);
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            return std::nullopt;
+    }
+    return make_bitstring(tag::CTX_7, bits);
+}
+
+// EimIdType ::= INTEGER { eimIdTypeOid(1), eimIdTypeFqdn(2),
+// eimIdTypeProprietary(3) }; accepts the short/full names or the number.
+std::optional<long> eim_id_type_value(const Json &value)
+{
+    if (value.is_number_integer()) {
+        long v = value.get<long>();
+        return (v >= 1 && v <= 3) ? std::optional<long>(v) : std::nullopt;
+    }
+    if (!value.is_string())
+        return std::nullopt;
+    const std::string name = value.get<std::string>();
+    if (name == "oid" || name == "eimIdTypeOid")
+        return 1;
+    if (name == "fqdn" || name == "eimIdTypeFqdn")
+        return 2;
+    if (name == "proprietary" || name == "eimIdTypeProprietary")
+        return 3;
+    return std::nullopt;
+}
+
+// Build an EimConfigurationData SEQUENCE either from a complete hex DER blob
+// ("eimConfigurationData" member, the classic format) or from the structured
+// members submitted by the web UI Register eIM / Update eIM form.
+std::optional<Tlv> eim_configuration_data_to_asn(const Json &eco)
+{
+    if (!eco.is_object())
+        return std::nullopt;
+
+    if (eco.contains("eimConfigurationData")) {
+        if (!eco["eimConfigurationData"].is_string() || eco.size() != 1)
+            return std::nullopt;
+        try {
+            Bytes der = hex_to_binary(eco["eimConfigurationData"].get<std::string>());
+            Tlv cfg = Tlv::parse_all(der);
+            if (cfg.tag != tag::SEQUENCE)
+                return std::nullopt;
+            return cfg;
+        } catch (const std::exception &) {
+            return std::nullopt;
+        }
+    }
+
+    // EimConfigurationData ::= SEQUENCE { eimId [0], eimFqdn [1], eimIdType
+    // [2], counterValue [3], associationToken [4], eimPublicKeyData [5],
+    // trustedPublicKeyDataTls [6], eimSupportedProtocol [7], euiccCiPKId [8],
+    // indirectProfileDownload [9] NULL }
+    if (!eco.contains("eimId") || !eco["eimId"].is_string())
+        return std::nullopt;
+    size_t known = 1;
+    std::vector<Tlv> children{Tlv::make_string(tag::CTX_0, eco["eimId"].get<std::string>())};
+    if (eco.contains("eimFqdn")) {
+        if (!eco["eimFqdn"].is_string())
+            return std::nullopt;
+        children.push_back(Tlv::make_string(tag::CTX_1, eco["eimFqdn"].get<std::string>()));
+        known++;
+    }
+    if (eco.contains("eimIdType")) {
+        std::optional<long> id_type = eim_id_type_value(eco["eimIdType"]);
+        if (!id_type)
+            return std::nullopt;
+        children.push_back(Tlv::make_integer(tag::CTX_2, *id_type));
+        known++;
+    }
+    if (eco.contains("counterValue")) {
+        if (!eco["counterValue"].is_number_integer())
+            return std::nullopt;
+        children.push_back(Tlv::make_integer(tag::CTX_3, eco["counterValue"].get<long>()));
+        known++;
+    }
+    if (eco.contains("associationToken")) {
+        // -1 instructs the eUICC to calculate an association token
+        if (!eco["associationToken"].is_number_integer())
+            return std::nullopt;
+        children.push_back(Tlv::make_integer(tag::CTX_4, eco["associationToken"].get<long>()));
+        known++;
+    }
+    if (eco.contains("eimPublicKey")) {
+        std::optional<Tlv> key_data = key_data_to_asn(tag::CTX_C5, eco["eimPublicKey"]);
+        if (!key_data)
+            return std::nullopt;
+        children.push_back(*key_data);
+        known++;
+    }
+    if (eco.contains("tlsCertificate")) {
+        std::optional<Tlv> key_data = key_data_to_asn(tag::CTX_C6, eco["tlsCertificate"]);
+        if (!key_data)
+            return std::nullopt;
+        children.push_back(*key_data);
+        known++;
+    }
+    if (eco.contains("eimSupportedProtocols")) {
+        std::optional<Tlv> protocols = supported_protocols_to_asn(eco["eimSupportedProtocols"]);
+        if (!protocols)
+            return std::nullopt;
+        children.push_back(*protocols);
+        known++;
+    }
+    if (eco.contains("euiccCiPKId")) {
+        std::optional<Bytes> pkid = json_hex(eco, "euiccCiPKId");
+        if (!pkid)
+            return std::nullopt;
+        children.push_back(Tlv::make(tag::CTX_8, *pkid));
+        known++;
+    }
+    if (eco.contains("indirectProfileDownload")) {
+        if (!eco["indirectProfileDownload"].is_boolean())
+            return std::nullopt;
+        if (eco["indirectProfileDownload"].get<bool>())
+            children.push_back(Tlv::make_null(tag::CTX_9));
+        known++;
+    }
+    if (eco.size() != known)
+        return std::nullopt;
+    return Tlv::make(tag::SEQUENCE, children);
+}
+
 // Eco ::= CHOICE { addEim [8], deleteEim [9], updateEim [10], listEim [11] }
 std::optional<Tlv> eco_to_asn_addEim(const Json &eco, uint32_t choice_tag)
 {
-    if (!eco.is_object() || !eco.contains("eimConfigurationData") ||
-        !eco["eimConfigurationData"].is_string()) {
+    // The Eco CHOICE alternative is the implicitly re-tagged
+    // EimConfigurationData SEQUENCE.
+    std::optional<Tlv> cfg = eim_configuration_data_to_asn(eco);
+    if (!cfg) {
         LOG_ERROR("REST: order with bad addEim/updateEim eCO: ", eco.dump());
         return std::nullopt;
     }
-    try {
-        // The order carries a DER encoded EimConfigurationData (SEQUENCE) in
-        // hex; the Eco CHOICE alternative is the implicitly re-tagged
-        // SEQUENCE.
-        Bytes der = hex_to_binary(eco["eimConfigurationData"].get<std::string>());
-        Tlv cfg = Tlv::parse_all(der);
-        if (cfg.tag != tag::SEQUENCE)
-            throw std::runtime_error("EimConfigurationData must be a SEQUENCE");
-        return Tlv(choice_tag, cfg.value);
-    } catch (const std::exception &e) {
-        LOG_ERROR("REST: order with bad addEim/updateEim eCO: ", eco.dump(), " (", e.what(), ")");
-        return std::nullopt;
-    }
+    return Tlv(choice_tag, cfg->value);
 }
 
 std::optional<Tlv> eco_to_asn_deleteEim(const Json &eco)
@@ -205,6 +422,312 @@ std::optional<Tlv> eco_to_asn_listEim(const Json &eco)
         return std::nullopt;
     }
     return Tlv::make(tag::CTX_C11, std::vector<Tlv>{});
+}
+
+// ---------------------------------------------------------------------
+// ipaconfig facility: custom IPAe applet configuration (see the custom
+// IpaConfigRequest/IpaConfigResult definitions in
+// asn1/sgp.32-1.2-Final_IPAe_configuration.asn). All types below live in an
+// AUTOMATIC TAGS module; untagged SEQUENCE members/CHOICE alternatives
+// therefore carry automatic context tags.
+// ---------------------------------------------------------------------
+
+// BOOLEAN content with a context tag.
+Tlv make_boolean(uint32_t tag_value, bool value)
+{
+    return Tlv(tag_value, Bytes{static_cast<uint8_t>(value ? 0xFF : 0x00)});
+}
+
+// OCTET STRING (SIZE(octets)) holding an unsigned integer, big endian
+// (Octet1/Octet2 of the applet configuration data).
+std::optional<Tlv> make_sized_octet_integer(uint32_t tag_value, const Json &value, size_t octets)
+{
+    if (!value.is_number_integer())
+        return std::nullopt;
+    long v = value.get<long>();
+    if (v < 0 || (octets < 8 && v >= (1L << (8 * octets))))
+        return std::nullopt;
+    return Tlv(tag_value, lpad_binary(integer_to_bytes(static_cast<uint64_t>(v)), 0, octets));
+}
+
+// Interpret an Octet1/Octet2/OctetTo16 content as an unsigned integer.
+std::optional<int64_t> octet_integer(const Tlv &tlv)
+{
+    if (tlv.value.empty() || tlv.value.size() > 8)
+        return std::nullopt;
+    int64_t v = 0;
+    for (uint8_t byte : tlv.value)
+        v = (v << 8) | byte;
+    return v;
+}
+
+// The trigger flags of ReasonForPollingType ([1]..[9] BOOLEAN OPTIONAL).
+struct PollingFlag {
+    const char *name;
+    uint32_t tag;
+};
+const PollingFlag POLLING_FLAGS[] = {
+    {"pollingAtPowerOn", tag::CTX_1},          {"pollingAtMCCChange", tag::CTX_2},
+    {"pollingAtMNCChange", tag::CTX_3},        {"pollingAtImeiChange", tag::CTX_4},
+    {"pollingAtRegularPeriod", tag::CTX_5},    {"pollingAtFallback", tag::CTX_6},
+    {"pollingAtDeviceTrigViaApdu", tag::CTX_7}, {"pollingAtDeviceTrigViaStk", tag::CTX_8},
+    {"pollingAtRemoteTrig", tag::CTX_9},
+};
+
+// The numeric members of PollingConfigData ('D1'..'D7', Octet2/OctetTo16
+// coded with two octets).
+struct PollingCounter {
+    const char *name;
+    uint32_t tag;
+};
+const PollingCounter POLLING_COUNTERS[] = {
+    {"regularPollingPeriod", 0xD1},
+    {"pollingInterval", 0xD2},
+    {"pollingAfterStatusCountAtPowerToPLI", 0xD3},
+    {"pollingAfterStatusCountAtPowerOn", 0xD4},
+    {"pollingAfterPowerOnCount", 0xD5},
+    {"pollingAfterStatusCountAtMccChange", 0xD6},
+    {"pollingAfterStatusCountAtMncChange", 0xD7},
+};
+
+// PollingConfigData ::= SEQUENCE { pollingType [PRIVATE 16]
+// ReasonForPollingType, regularPollingPeriod [PRIVATE 17] .. [PRIVATE 23] }.
+// The JSON object carries the trigger flags and the counters side by side;
+// re-tag the resulting SEQUENCE value with the wanted member tag.
+std::optional<Tlv> polling_config_to_asn(const Json &cfg, uint32_t member_tag)
+{
+    if (!cfg.is_object())
+        return std::nullopt;
+    size_t known = 0;
+    std::vector<Tlv> flags;
+    for (const PollingFlag &flag : POLLING_FLAGS) {
+        if (!cfg.contains(flag.name))
+            continue;
+        if (!cfg[flag.name].is_boolean())
+            return std::nullopt;
+        flags.push_back(make_boolean(flag.tag, cfg[flag.name].get<bool>()));
+        known++;
+    }
+    // pollingType 'F0' is a mandatory member (the trigger flags mask)
+    std::vector<Tlv> children{Tlv::make(0xF0, flags)};
+    for (const PollingCounter &counter : POLLING_COUNTERS) {
+        if (!cfg.contains(counter.name))
+            continue;
+        std::optional<Tlv> value = make_sized_octet_integer(counter.tag, cfg[counter.name], 2);
+        if (!value)
+            return std::nullopt;
+        children.push_back(*value);
+        known++;
+    }
+    if (cfg.size() != known)
+        return std::nullopt;
+    return Tlv(member_tag, Tlv::make(tag::SEQUENCE, children).value);
+}
+
+// ResilienceConfigData ::= SEQUENCE { fallbackAfterStatusCount [PRIVATE 24],
+// rollbackAfterStatusCount [PRIVATE 25], resilienceBehavior [PRIVATE 26] }.
+// The members of the nested ResilienceBehavior are given flattened in the
+// same JSON object.
+std::optional<Tlv> resilience_config_to_asn(const Json &cfg, uint32_t member_tag)
+{
+    if (!cfg.is_object())
+        return std::nullopt;
+    size_t known = 0;
+    std::vector<Tlv> children;
+    if (cfg.contains("fallbackAfterStatusCount")) {
+        std::optional<Tlv> value =
+            make_sized_octet_integer(0xD8, cfg["fallbackAfterStatusCount"], 2);
+        if (!value)
+            return std::nullopt;
+        children.push_back(*value);
+        known++;
+    }
+    if (cfg.contains("rollbackAfterStatusCount")) {
+        std::optional<Tlv> value =
+            make_sized_octet_integer(0xD9, cfg["rollbackAfterStatusCount"], 2);
+        if (!value)
+            return std::nullopt;
+        children.push_back(*value);
+        known++;
+    }
+    // ResilienceBehavior ::= SEQUENCE { triggerFallbackUnreachableEim [1]
+    // BOOLEAN, triggerRollbackUnreachableEim [2] BOOLEAN,
+    // fallbackMechanismType [3] Octet1, ignoreNSEDuringMonitoring [4] Octet1 }
+    std::vector<Tlv> behavior;
+    if (cfg.contains("triggerFallbackUnreachableEim")) {
+        if (!cfg["triggerFallbackUnreachableEim"].is_boolean())
+            return std::nullopt;
+        behavior.push_back(
+            make_boolean(tag::CTX_1, cfg["triggerFallbackUnreachableEim"].get<bool>()));
+        known++;
+    }
+    if (cfg.contains("triggerRollbackUnreachableEim")) {
+        if (!cfg["triggerRollbackUnreachableEim"].is_boolean())
+            return std::nullopt;
+        behavior.push_back(
+            make_boolean(tag::CTX_2, cfg["triggerRollbackUnreachableEim"].get<bool>()));
+        known++;
+    }
+    if (cfg.contains("fallbackMechanismType")) {
+        // '00': fallback attribute as defined in SGP.32, '01': round robin
+        const Json &type = cfg["fallbackMechanismType"];
+        long value;
+        if (type.is_string() && type.get<std::string>() == "fallbackAttribute")
+            value = 0;
+        else if (type.is_string() && type.get<std::string>() == "roundRobin")
+            value = 1;
+        else if (type.is_number_integer() && type.get<long>() >= 0 && type.get<long>() <= 1)
+            value = type.get<long>();
+        else
+            return std::nullopt;
+        behavior.push_back(Tlv(tag::CTX_3, Bytes{static_cast<uint8_t>(value)}));
+        known++;
+    }
+    if (cfg.contains("ignoreNSEDuringMonitoring")) {
+        std::optional<Tlv> value =
+            make_sized_octet_integer(tag::CTX_4, cfg["ignoreNSEDuringMonitoring"], 1);
+        if (!value)
+            return std::nullopt;
+        behavior.push_back(*value);
+        known++;
+    }
+    if (!behavior.empty())
+        children.push_back(Tlv::make(0xFA, behavior));
+    if (cfg.size() != known || children.empty())
+        return std::nullopt;
+    return Tlv(member_tag, Tlv::make(tag::SEQUENCE, children).value);
+}
+
+// IpaProfileConfigData ::= SEQUENCE { pollingConfig [0] PollingConfigData
+// OPTIONAL, resilienceConfig [1] ResilienceConfigData OPTIONAL } (automatic
+// tags), re-tagged with the wanted member/alternative tag.
+std::optional<Tlv> profile_config_to_asn(const Json &data, uint32_t member_tag)
+{
+    if (!data.is_object())
+        return std::nullopt;
+    size_t known = 0;
+    std::vector<Tlv> children;
+    if (data.contains("pollingConfig")) {
+        std::optional<Tlv> polling = polling_config_to_asn(data["pollingConfig"], tag::CTX_C0);
+        if (!polling)
+            return std::nullopt;
+        children.push_back(*polling);
+        known++;
+    }
+    if (data.contains("resilienceConfig")) {
+        std::optional<Tlv> resilience =
+            resilience_config_to_asn(data["resilienceConfig"], tag::CTX_C1);
+        if (!resilience)
+            return std::nullopt;
+        children.push_back(*resilience);
+        known++;
+    }
+    if (data.size() != known || children.empty())
+        return std::nullopt;
+    return Tlv(member_tag, Tlv::make(tag::SEQUENCE, children).value);
+}
+
+// IpaConfigurationData ::= SEQUENCE { connectionRetries [PRIVATE 1] Octet1
+// OPTIONAL, smartRetryDelay [PRIVATE 2] Octet2 OPTIONAL }
+std::optional<Tlv> ipa_configuration_data_to_asn(const Json &data, uint32_t member_tag)
+{
+    if (!data.is_object())
+        return std::nullopt;
+    size_t known = 0;
+    std::vector<Tlv> children;
+    if (data.contains("connectionRetries")) {
+        std::optional<Tlv> value = make_sized_octet_integer(0xC1, data["connectionRetries"], 1);
+        if (!value)
+            return std::nullopt;
+        children.push_back(*value);
+        known++;
+    }
+    if (data.contains("smartRetryDelay")) {
+        std::optional<Tlv> value = make_sized_octet_integer(0xC2, data["smartRetryDelay"], 2);
+        if (!value)
+            return std::nullopt;
+        children.push_back(*value);
+        known++;
+    }
+    if (data.size() != known || children.empty())
+        return std::nullopt;
+    return Tlv(member_tag, Tlv::make(tag::SEQUENCE, children).value);
+}
+
+// Convert one entry of an ipaconfig order into a
+// ReadIpaConfigOperation/WriteIpaConfigOperation alternative. "is_read"
+// reports which of the two CHOICEs the entry belongs to.
+std::optional<Tlv> ipaconfig_operation_to_asn(const Json &entry, bool &is_read)
+{
+    if (!entry.is_object() || entry.size() != 1) {
+        LOG_ERROR("REST: order with unknown/unsupported ipaconfig operation: ", entry.dump());
+        return std::nullopt;
+    }
+    auto it = entry.begin();
+    const std::string kind = it.key();
+    const Json &params = it.value();
+    std::optional<Tlv> converted;
+
+    // ReadIpaConfigOperation ::= CHOICE { readIpaConfig [1] SEQUENCE {},
+    // readDefaultProfileConfig [3] SEQUENCE {}, readSpecificProfileConfig [5]
+    // SEQUENCE { iccid '5A' } }
+    is_read = true;
+    if (kind == "readIpaConfig") {
+        if (!params.is_object() || !params.empty())
+            converted = std::nullopt;
+        else
+            converted = Tlv::make(tag::CTX_C1, std::vector<Tlv>{});
+    } else if (kind == "readDefaultProfileConfig") {
+        if (!params.is_object() || !params.empty())
+            converted = std::nullopt;
+        else
+            converted = Tlv::make(tag::CTX_C3, std::vector<Tlv>{});
+    } else if (kind == "readSpecificProfileConfig") {
+        std::optional<Bytes> iccid = json_hex(params, "iccid");
+        if (!iccid || params.size() != 1)
+            converted = std::nullopt;
+        else
+            converted = Tlv::make(tag::CTX_C5,
+                                  std::vector<Tlv>{Tlv::make(tag::APP_ICCID, *iccid)});
+    }
+    // WriteIpaConfigOperation ::= CHOICE { writeIpaConfig [2]
+    // IpaConfigurationData, writeDefaultProfileConfig [4]
+    // IpaProfileConfigData, addOrUpdateSpecificProfileConfig [6] SEQUENCE {
+    // iccid '5A', specificProfileConfigData IpaProfileConfigData },
+    // deleteSpecificProfileConfig [7] SEQUENCE { iccid '5A' } }
+    else if (kind == "writeIpaConfig") {
+        is_read = false;
+        converted = ipa_configuration_data_to_asn(params, tag::CTX_C2);
+    } else if (kind == "writeDefaultProfileConfig") {
+        is_read = false;
+        converted = profile_config_to_asn(params, tag::CTX_C4);
+    } else if (kind == "addOrUpdateSpecificProfileConfig") {
+        is_read = false;
+        std::optional<Bytes> iccid = json_hex(params, "iccid");
+        std::optional<Tlv> config;
+        if (params.is_object() && params.contains("specificProfileConfigData"))
+            config = profile_config_to_asn(params["specificProfileConfigData"], tag::SEQUENCE);
+        if (!iccid || !config || params.size() != 2)
+            converted = std::nullopt;
+        else
+            converted = Tlv::make(tag::CTX_C6,
+                                  std::vector<Tlv>{Tlv::make(tag::APP_ICCID, *iccid), *config});
+    } else if (kind == "deleteSpecificProfileConfig") {
+        is_read = false;
+        std::optional<Bytes> iccid = json_hex(params, "iccid");
+        if (!iccid || params.size() != 1)
+            converted = std::nullopt;
+        else
+            converted = Tlv::make(tag::CTX_C7,
+                                  std::vector<Tlv>{Tlv::make(tag::APP_ICCID, *iccid)});
+    } else {
+        LOG_ERROR("REST: order with unknown/unsupported ipaconfig operation: ", entry.dump());
+        return std::nullopt;
+    }
+
+    if (!converted)
+        LOG_ERROR("REST: order with bad ipaconfig operation: ", entry.dump());
+    return converted;
 }
 
 // Format the EuiccPackageSigned SEQUENCE around a generated euiccPackage
@@ -477,6 +1000,141 @@ Json euicc_result_data_to_json(const Tlv &result_data)
     }
 }
 
+// -- decoding of the IpaConfigResult data back to JSON --
+
+// PollingConfigData to JSON (reverse of polling_config_to_asn).
+Json polling_config_to_json(const Tlv &polling_config)
+{
+    Json out = Json::object();
+    if (auto polling_type = polling_config.find(0xF0)) {
+        for (const PollingFlag &flag : POLLING_FLAGS) {
+            if (auto value = polling_type->find(flag.tag))
+                out[flag.name] = !value->value.empty() && value->value[0] != 0;
+        }
+    }
+    for (const PollingCounter &counter : POLLING_COUNTERS) {
+        if (auto value = polling_config.find(counter.tag)) {
+            if (auto number = octet_integer(*value))
+                out[counter.name] = *number;
+        }
+    }
+    return out;
+}
+
+// ResilienceConfigData to JSON (reverse of resilience_config_to_asn, the
+// ResilienceBehavior members flattened).
+Json resilience_config_to_json(const Tlv &resilience_config)
+{
+    Json out = Json::object();
+    if (auto fallback = resilience_config.find(0xD8)) {
+        if (auto number = octet_integer(*fallback))
+            out["fallbackAfterStatusCount"] = *number;
+    }
+    if (auto rollback = resilience_config.find(0xD9)) {
+        if (auto number = octet_integer(*rollback))
+            out["rollbackAfterStatusCount"] = *number;
+    }
+    if (auto behavior = resilience_config.find(0xFA)) {
+        if (auto trigger = behavior->find(tag::CTX_1))
+            out["triggerFallbackUnreachableEim"] = !trigger->value.empty() &&
+                                                   trigger->value[0] != 0;
+        if (auto trigger = behavior->find(tag::CTX_2))
+            out["triggerRollbackUnreachableEim"] = !trigger->value.empty() &&
+                                                   trigger->value[0] != 0;
+        if (auto type = behavior->find(tag::CTX_3)) {
+            if (auto number = octet_integer(*type))
+                out["fallbackMechanismType"] = *number == 0   ? Json("fallbackAttribute")
+                                               : *number == 1 ? Json("roundRobin")
+                                                              : Json(*number);
+        }
+        if (auto ignore = behavior->find(tag::CTX_4)) {
+            if (auto number = octet_integer(*ignore))
+                out["ignoreNSEDuringMonitoring"] = *number;
+        }
+    }
+    return out;
+}
+
+// IpaProfileConfigData to JSON.
+Json profile_config_data_to_json(const Tlv &data)
+{
+    Json out = Json::object();
+    if (auto polling = data.find(tag::CTX_C0))
+        out["pollingConfig"] = polling_config_to_json(*polling);
+    if (auto resilience = data.find(tag::CTX_C1))
+        out["resilienceConfig"] = resilience_config_to_json(*resilience);
+    return out;
+}
+
+// IpaConfigurationData to JSON.
+Json ipa_configuration_data_to_json(const Tlv &data)
+{
+    Json out = Json::object();
+    if (auto retries = data.find(0xC1)) {
+        if (auto number = octet_integer(*retries))
+            out["connectionRetries"] = *number;
+    }
+    if (auto delay = data.find(0xC2)) {
+        if (auto number = octet_integer(*delay))
+            out["smartRetryDelay"] = *number;
+    }
+    return out;
+}
+
+// One IpaConfigResultData CHOICE entry ([1]..[7], explicit wrappers around
+// the per-operation result CHOICEs) to JSON.
+Json ipa_config_result_data_to_json(const Tlv &result_data)
+{
+    struct ResultSpec {
+        uint32_t tag;
+        const char *name;
+        bool profile_config; // data alternative is an IpaProfileConfigData
+        std::initializer_list<std::pair<int64_t, const char *>> errors;
+    };
+    static const std::initializer_list<std::pair<int64_t, const char *>> plain_errors = {
+        {127, "undefinedError"}};
+    static const std::initializer_list<std::pair<int64_t, const char *>> iccid_errors = {
+        {1, "iccidOrAidNotFound"}, {127, "undefinedError"}};
+    static const ResultSpec specs[] = {
+        {tag::CTX_C1, "readIpaConfigResult", false, plain_errors},
+        {tag::CTX_C2, "writeIpaConfigResult", false, plain_errors},
+        {tag::CTX_C3, "readDefaultProfileConfigResult", true, plain_errors},
+        {tag::CTX_C4, "writeDefaultProfileConfigResult", true, plain_errors},
+        {tag::CTX_C5, "readSpecificProfileConfig", true, iccid_errors},
+        {tag::CTX_C6, "addOrUpdateSpecificProfileConfig", true, iccid_errors},
+    };
+
+    // deleteSpecificProfileConfigResult [7] ::= CHOICE { ok [0] NULL,
+    // errorCode [1] }
+    if (result_data.tag == tag::CTX_C7) {
+        std::vector<Tlv> alts = result_data.children();
+        if (alts.size() == 1 && alts[0].tag == tag::CTX_0)
+            return Json{{"deleteSpecificProfileConfig", Json{{"result", "ok"}}}};
+        if (alts.size() == 1 && alts[0].tag == tag::CTX_1)
+            return Json{{"deleteSpecificProfileConfig",
+                         Json{{"result", named_integer(alts[0].as_integer(), iccid_errors)}}}};
+        return Json{{"deleteSpecificProfileConfig", Json{{"result", "malformedResult"}}}};
+    }
+
+    for (const ResultSpec &spec : specs) {
+        if (result_data.tag != spec.tag)
+            continue;
+        // the per-operation results are CHOICEs of the (merged) configuration
+        // data [0] and an errorCode [1]
+        std::vector<Tlv> alts = result_data.children();
+        if (alts.size() == 1 && alts[0].tag == tag::CTX_C0) {
+            Json config = spec.profile_config ? profile_config_data_to_json(alts[0])
+                                              : ipa_configuration_data_to_json(alts[0]);
+            return Json{{spec.name, Json{{"result", "ok"}, {"config", config}}}};
+        }
+        if (alts.size() == 1 && alts[0].tag == tag::CTX_1)
+            return Json{{spec.name,
+                         Json{{"result", named_integer(alts[0].as_integer(), spec.errors)}}}};
+        return Json{{spec.name, Json{{"result", "malformedResult"}}}};
+    }
+    return Json{{"error", "malformedResult"}};
+}
+
 } // namespace
 
 Json named_integer(int64_t value,
@@ -576,16 +1234,113 @@ std::optional<Tlv> eco_order_to_euiccPackageSigned(const Json &order, const Byte
 
 std::optional<Tlv> edr_order_to_ipaEuiccDataRequest(const Json &order)
 {
-    // TODO: also add support for the two optional parameters
-    // SubjectKeyIdentifier and searchCriteria
-    if (!order.is_object() || !order.contains("edr"))
+    // TODO: also add support for the optional searchCriteria parameter
+    if (!order.is_object() || !order.contains("edr") || !order["edr"].is_object())
         return std::nullopt;
-    std::optional<Bytes> tag_list = json_hex(order["edr"], "tagList");
-    if (!tag_list || order["edr"].size() != 1)
+    const Json &edr = order["edr"];
+    std::optional<Bytes> tag_list = json_hex(edr, "tagList");
+    if (!tag_list)
         return std::nullopt;
-    // IpaEuiccDataRequest ::= [82] SEQUENCE { tagList '5C', ... }
-    return Tlv::make(tag::IpaEuiccDataRequest,
-                     std::vector<Tlv>{Tlv::make(tag::APP_TAG_LIST, *tag_list)});
+    // IpaEuiccDataRequest ::= [82] SEQUENCE { tagList '5C', euiccCiPKId
+    // SubjectKeyIdentifier OPTIONAL, searchCriteria [1] OPTIONAL }; the
+    // euiccCiPKId keeps its native OCTET STRING tag ('04').
+    size_t known = 1;
+    std::vector<Tlv> children{Tlv::make(tag::APP_TAG_LIST, *tag_list)};
+    if (edr.contains("euiccCiPKId")) {
+        std::optional<Bytes> pkid = json_hex(edr, "euiccCiPKId");
+        if (!pkid)
+            return std::nullopt;
+        children.push_back(Tlv::make(tag::OCTET_STRING, *pkid));
+        known++;
+    }
+    if (edr.size() != known)
+        return std::nullopt;
+    return Tlv::make(tag::IpaEuiccDataRequest, children);
+}
+
+std::optional<Tlv> ipaconfig_order_to_ipaConfigRequestSigned(const Json &order,
+                                                             const Bytes &eid_value,
+                                                             const Bytes &transaction_id)
+{
+    if (!order.is_object() || !order.contains("ipaconfig") || !order["ipaconfig"].is_array() ||
+        order["ipaconfig"].empty()) {
+        LOG_ERROR("REST: malformed ipaconfig order: ", order.dump());
+        return std::nullopt;
+    }
+    // IpaConfigOperation ::= CHOICE { readOperationList [0] SEQUENCE OF
+    // ReadIpaConfigOperation, writeOperationList [1] SEQUENCE OF
+    // WriteIpaConfigOperation }: read and write operations cannot be mixed
+    // within one request.
+    std::vector<Tlv> operations;
+    bool list_is_read = false;
+    for (const Json &entry : order["ipaconfig"]) {
+        bool is_read = false;
+        std::optional<Tlv> converted = ipaconfig_operation_to_asn(entry, is_read);
+        if (!converted)
+            return std::nullopt;
+        if (!operations.empty() && is_read != list_is_read) {
+            LOG_ERROR("REST: ipaconfig order mixes read and write operations: ", order.dump());
+            return std::nullopt;
+        }
+        list_is_read = is_read;
+        operations.push_back(*converted);
+    }
+    Tlv operation_list = Tlv::make(list_is_read ? tag::CTX_C0 : tag::CTX_C1, operations);
+
+    // IpaConfigRequestSigned ::= SEQUENCE { eimId [0], eidValue '5A',
+    // eimTransactionId [2], ipaConfigOperation }
+    return Tlv::make(tag::SEQUENCE, std::vector<Tlv>{
+                                        Tlv::make_string(tag::CTX_0, config().eim_id),
+                                        Tlv::make(tag::APP_ICCID, eid_value),
+                                        Tlv::make(tag::CTX_2, transaction_id),
+                                        operation_list,
+                                    });
+}
+
+std::string transactionId_from_ipaConfigResult(const Tlv &ipa_config_result)
+{
+    // IpaConfigResult ::= [PRIVATE 10] CHOICE { ipaConfigSuccessResult [0],
+    // ipaConfigErrorResult [1] }; both alternatives carry the OPTIONAL
+    // eimTransactionId [0].
+    std::vector<Tlv> alternatives = ipa_config_result.children();
+    if (alternatives.size() != 1)
+        return "";
+    std::optional<Tlv> transaction_id = alternatives[0].find(tag::CTX_0);
+    if (!transaction_id)
+        return "";
+    return binary_to_hex(transaction_id->value);
+}
+
+Json ipaConfigResult_to_outcome(const Tlv &ipa_config_result)
+{
+    std::vector<Tlv> alternatives = ipa_config_result.children();
+    if (alternatives.size() != 1)
+        return Json::array({Json{{"ipaConfigError", "malformedResult"}}});
+    const Tlv &alternative = alternatives[0];
+
+    if (alternative.tag == tag::CTX_C1 /* ipaConfigErrorResult */) {
+        std::optional<Tlv> error_code = alternative.find(tag::INTEGER);
+        Json code = error_code ? named_integer(error_code->as_integer(),
+                                               {{1, "eimNotFound"},
+                                                {2, "eimSignatureInvalid"},
+                                                {3, "invalidEid"},
+                                                {104, "ecallActive"},
+                                                {127, "undefinedError"}})
+                               : Json("undefinedError");
+        return Json::array({Json{{"ipaConfigError", code}}});
+    }
+    if (alternative.tag != tag::CTX_C0 /* ipaConfigSuccessResult */)
+        return Json::array({Json{{"ipaConfigError", "malformedResult"}}});
+
+    // IpaConfigSuccessResult ::= SEQUENCE { eimTransactionId [0] OPTIONAL,
+    // ipaConfigResultDataList SEQUENCE OF IpaConfigResultData }
+    Json outcome = Json::array();
+    std::optional<Tlv> result_list = alternative.find(tag::SEQUENCE);
+    if (!result_list)
+        return outcome;
+    for (const Tlv &result_data : result_list->children())
+        outcome.push_back(ipa_config_result_data_to_json(result_data));
+    return outcome;
 }
 
 Json euiccPackageResultDataSigned_to_outcome(const Tlv &data_signed)

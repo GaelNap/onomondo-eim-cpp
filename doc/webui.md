@@ -68,29 +68,56 @@ with three groups:
   Profile, Get eUICC Data, List Profile Info, Update Profile Fallback
   Attribute
 * **eCO**: Register eIM, Update eIM, List eIM, Delete eIM
-* **Applet management**: Read Applet Parameters, Update Applet Parameters
+* **Applet management**: Read Applet Parameters, Update Applet Parameters,
+  Update Applet V3 Configuration
 
 Each order type exposes its specific input fields. **Download Profile**
-follows the classic layout: `Download Using` selects between a
-matching ID (with the `Targeted Matching ID` download method; profile pools
-and CMPs are not supported by this eIM) and a raw activation code. With
-`Matching ID` selected, the activation code handed to the eSIM is composed
-as `1$<SM-DP+ address>$<matching ID>`. The `Advanced Configuration` toggle
-reveals the `Download Mode Hint` (Direct = contact SM-DP+ directly,
-Indirect = via eIM); the hint is stored with the order for documentation
-purposes, the download mode is ultimately decided by the IPA capabilities
-of the card.
+follows the classic layout: `Download Using` selects between a matching ID
+and a raw activation code. With `Matching ID` selected, the activation code
+handed to the eSIM is composed as `1$<SM-DP+ address>$<matching ID>`. The
+`Advanced Configuration` toggle reveals the `Download Mode Hint` (Direct =
+contact SM-DP+ directly, Indirect = via eIM); the hint is stored with the
+order for documentation purposes, the download mode is ultimately decided
+by the IPA capabilities of the card.
 
 `Update Profile Fallback Attribute` maps to the SGP.32 v1.2
-`setFallbackAttribute`/`unsetFallbackAttribute` PSMOs. `Get eUICC Data`
-creates an eUICC data request (eDR) with a configurable tag list.
-`Register eIM`/`Update eIM` take the `EimConfigurationData` as hex DER (a
-helper button fills in the configuration of this eIM instance).
+`setFallbackAttribute`/`unsetFallbackAttribute` PSMOs.
 
-The **applet management** orders operate on the eIM-local eUICC parameters
-(the `euicc` facility): `Read Applet Parameters` reports the current
-counter value, association token, consumer eUICC flag and signing key as
-the order outcome; `Update Applet Parameters` changes them.
+**Get eUICC Data** creates an eUICC data request (eDR): the `Data List`
+check boxes select the requested data objects (the tag list is assembled
+from the selection), the optional `EUICC CiPKId` field carries the CI
+public key identifier the eUICC shall use for signature creation.
+
+**List Profile Info** queries the installed profiles; the
+`Default Queried Data` check boxes (all enabled by default) select the
+returned `ProfileInfo` members, including the SGP.32 v1.2 emergency
+profile and fallback attributes.
+
+**Register eIM**/**Update eIM** build the `EimConfigurationData` from
+individual fields: the eIM ID type (OID/FQDN/Proprietary), `eIM FQDN` and
+`eIM ID`, the security options (counter value, association token request,
+EUICC CI PKId, indirect profile download), the `eIM Public Key` and
+`TLS Certificate` file drop zones (PEM or DER files, max 1MB) and the
+`eIM Supported Protocols` check boxes. Alternatively a complete hex DER
+`EimConfigurationData` can be pasted (a helper button fills in the
+configuration of this eIM instance).
+
+The **applet management** orders `Read Applet Parameters` and
+`Update Applet Parameters` operate on the eIM-local eUICC parameters (the
+`euicc` facility): reading reports the current counter value, association
+token, consumer eUICC flag and signing key as the order outcome; updating
+changes them.
+
+**Update Applet V3 Configuration** (the `ipaconfig` facility) sends a
+signed `writeDefaultProfileConfig` operation of the custom
+`IpaConfigRequest` to the card
+(`asn1/sgp.32-1.2-Final_IPAe_configuration.asn`). The `Polling Parameters`
+section configures the polling trigger flags, counters and the polling
+local interface (`Disabled`/`STK Menu`/`APDU`/`APDU and STK Menu` mapping
+to the device trigger flags); the `Fallback Settings` section configures
+the fallback/rollback triggers, the service status counts and the fallback
+mechanism type (fallback attribute or round robin). Either section can be
+excluded with its check box at the top of the form.
 
 `⊕ Add Order` queues the currently configured operation so that several
 operations of the same category are combined into a single order (one
@@ -101,9 +128,9 @@ returns to the order list of the device.
 A created order stays **PENDING** until the eSIM (IPAd) polls the eIM with
 an ESipa.GetEimPackageRequest. At that point the order switches to
 **IN PROGRESS**; when the eSIM reports the result of the eUICC package
-(ESipa.ProvideEimPackageResult) the order becomes **DONE**. (Applet
-management orders are executed locally by the eIM and complete within a few
-seconds.)
+(ESipa.ProvideEimPackageResult) the order becomes **DONE**. (The
+`Read/Update Applet Parameters` orders are executed locally by the eIM and
+complete within a few seconds.)
 
 ### Order results
 

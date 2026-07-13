@@ -32,6 +32,20 @@ std::optional<Tlv> eco_order_to_euiccPackageSigned(const Json &order, const Byte
 // Generate an IpaEuiccDataRequest ('BF52' TLV) from an eDR order.
 std::optional<Tlv> edr_order_to_ipaEuiccDataRequest(const Json &order);
 
+// Generate an IpaConfigRequestSigned (SEQUENCE TLV) from an ipaconfig order
+// (custom IPAe applet configuration, see the IpaConfigRequest definition in
+// asn1/sgp.32-1.2-Final_IPAe_configuration.asn).
+std::optional<Tlv> ipaconfig_order_to_ipaConfigRequestSigned(const Json &order,
+                                                             const Bytes &eid_value,
+                                                             const Bytes &transaction_id);
+
+// Extract the eimTransactionId (hex) from an IpaConfigResult ('EA' TLV).
+// Returns an empty string when not present.
+std::string transactionId_from_ipaConfigResult(const Tlv &ipa_config_result);
+
+// Generate a JSON outcome from an IpaConfigResult ('EA' TLV).
+Json ipaConfigResult_to_outcome(const Tlv &ipa_config_result);
+
 // Generate a JSON outcome from an EuiccPackageResultDataSigned (SEQUENCE TLV).
 Json euiccPackageResultDataSigned_to_outcome(const Tlv &data_signed);
 

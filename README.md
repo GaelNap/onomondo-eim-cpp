@@ -30,9 +30,12 @@ as a HTTP server and uses JSON formatted requests and responses. (see also secti
 
 ### Web UI
 
-A browser based UI (served at `http://127.0.0.1:8080/ui` by default) to create PSMO/eCO orders and to inspect their
-results, including a field-by-field interpretation of the raw ESipa result data according to the GSMA SGP.32 v1.2
-ASN.1 definitions. (see also [Web UI](doc/webui.md))
+A browser based UI (served at `http://127.0.0.1:8080/ui` by default) to manage the device fleet and to create
+PSMO/eCO/applet orders and inspect their results, including a field-by-field interpretation of the raw ESipa result
+data according to the GSMA SGP.32 v1.2 ASN.1 definitions. (see also [Web UI](doc/webui.md))
+
+The UI can also be previewed standalone (demo mode, no C++ backend needed): `node webui/serve.js` locally, or import
+the repository into Bolt.new / StackBlitz which picks up the root `package.json` automatically.
 
 
 Getting Started

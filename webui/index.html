@@ -171,6 +171,9 @@
   .tree .ferr { color: var(--err); font-weight: 600; }
   .toolbar { display: flex; align-items: center; gap: 12px; padding: 0 0 12px; }
   .toolbar .spacer { flex: 1; }
+  .demobanner { background: #fff3cd; color: #7a5b00; border-bottom: 1px solid #eadfb0;
+                padding: 7px 20px; font-size: 12.5px; }
+  .demobanner b { letter-spacing: .4px; }
 </style>
 </head>
 <body>
@@ -182,8 +185,12 @@
   </nav>
   <span class="sub" id="eimInfo">connecting&hellip;</span>
 </header>
+<div id="demoBanner" class="demobanner" style="display:none"><b>DEMO MODE</b> &mdash;
+no eIM backend reachable, showing a captured example dataset. Orders created here are
+simulated locally (they are not sent to any eUICC).</div>
 <main id="main"></main>
 
+<script src="demo-data.js"></script>
 <script>
 "use strict";
 
@@ -221,13 +228,214 @@ function kvRow(key, value) {
 }
 const dash = '<span class="hint">-</span>';
 
+/* ================================================================== *
+ * demo mode: a client side mock of the eIM REST API
+ *
+ * Activated automatically when no eIM backend is reachable (e.g. when the
+ * page is served as a plain static file, locally or on Bolt.new). The
+ * dataset in demo-data.js was captured from a live onomondo-eim instance,
+ * so raw result data and ASN.1 interpretations are authentic. Orders
+ * created in demo mode are simulated locally: a fake eSIM "polls" a few
+ * seconds later and completes them.
+ * ================================================================== */
+let DEMO = false;
+let demoStore = null;
+
+function demoNow() { return Math.floor(Date.now() / 1000); }
+function demoUuid() {
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => {
+    const r = Math.random() * 16 | 0;
+    return (c === "x" ? r : (r & 0x3 | 0x8)).toString(16);
+  });
+}
+
+function initDemoStore() {
+  const data = window.EIM_DEMO_DATA ||
+      { capturedAt: demoNow(), info: { eimId: "eIM", vsn: "0.0.2", esipaIp: "127.0.0.1",
+        esipaPort: 8000, eimConfigurationData: "" }, devices: [], orders: [] };
+  demoStore = JSON.parse(JSON.stringify(data));
+  // shift the captured timestamps so the ages stay plausible
+  const shift = demoNow() - (demoStore.capturedAt || demoNow());
+  for (const device of demoStore.devices) {
+    device.firstSeen += shift;
+    device.lastSeen += shift;
+  }
+  for (const order of demoStore.orders)
+    order.timestamp = String(parseInt(order.timestamp, 10) + shift);
+  // make the dataset look like a fleet with some history
+  const main = demoStore.devices.find(d => d.label) || demoStore.devices[0];
+  if (main) main.firstSeen -= 15 * 86400;
+  const other = demoStore.devices.find(d => d !== main);
+  if (other) other.lastSeen = demoNow() - 2520; // "Recent"
+}
+
+function demoDevice(eid) {
+  return demoStore.devices.find(d => d.eidValue === eid);
+}
+
+function demoResponse(body, status, url) {
+  return { ok: (status || 200) < 400, status: status || 200, url: url || "",
+           json: async () => JSON.parse(JSON.stringify(body)) };
+}
+
+// outcome the fake eSIM reports for a demo-created order
+function demoOutcome(facility, order) {
+  const main = demoStore.devices.find(d => (d.profiles || []).length) || {};
+  const captured = kind => {
+    for (const entry of demoStore.orders) {
+      if (!Array.isArray(entry.outcome)) continue;
+      for (const item of entry.outcome)
+        if (item && typeof item === "object" && item[kind] !== undefined) return item;
+    }
+    return null;
+  };
+  if (facility === "download") {
+    return [{ profileInstallationResult: { finalResult: "successResult",
+              iccid: (main.profiles && main.profiles[0] ? main.profiles[0].iccid : "89000000000000000000") } }];
+  }
+  if (facility === "edr")
+    return [captured("euiccDataResult") || { euiccDataResult: { edrResult: "ok", euiccData: {} } }];
+  if (facility === "euicc") {
+    return (order.euicc || []).map(param => {
+      if (param.read) return captured("appletParameters") ||
+          { appletParameters: { counterValue: 1, associationToken: 1, consumerEuicc: true,
+                                signAlgo: "prime256v1", signPubKey: "" } };
+      return { euiccUpdateResult: "ok" };
+    });
+  }
+  const ops = order[facility] || [];
+  return ops.map(op => {
+    const kind = Object.keys(op)[0];
+    switch (kind) {
+    case "enable": return { enableResult: "ok" };
+    case "disable": return { disableResult: "ok" };
+    case "delete": return { deleteResult: "ok" };
+    case "listProfileInfo": return captured("listProfileInfoResult") ||
+        { listProfileInfoResult: { finalResult: "successResult", profileInfoList: main.profiles || [] } };
+    case "getRAT": return { getRATResult: [] };
+    case "configureAutoEnable": return { configureAutoEnableResult: "ok" };
+    case "setFallbackAttribute": return { setFallbackAttributeResult: "ok" };
+    case "unsetFallbackAttribute": return { unsetFallbackAttributeResult: "ok" };
+    case "addEim": return { addEimResult: { addEimResultCode: "ok", associationToken: 1 } };
+    case "updateEim": return { updateEimResult: "ok" };
+    case "deleteEim": return { deleteEimResult: "ok" };
+    case "listEim": return captured("listEimResult") ||
+        { listEimResult: { finalResult: "successResult", eimIdList: [{ eimId: demoStore.info.eimId }] } };
+    default: return { procedureError: "badOrder" };
+    }
+  });
+}
+
+function demoTouchDevice(eid, event) {
+  const device = demoDevice(eid);
+  if (device) {
+    device.lastSeen = demoNow();
+    device.lastEvent = event;
+  }
+}
+
+function demoApi(url, options) {
+  const path = url.split("?")[0];
+  let match;
+  if (path === "/")
+    return demoResponse(demoStore.info);
+  if (path === "/device/list") {
+    const devices = demoStore.devices.map(device => Object.assign({}, device,
+        { secondsSinceLastSeen: demoNow() - device.lastSeen }));
+    devices.sort((a, b) => b.lastSeen - a.lastSeen); // like the backend
+    return demoResponse({ devices: devices });
+  }
+  if ((match = path.match(/^\/device\/info\/([0-9A-Fa-f]+)$/))) {
+    const device = demoDevice(match[1]);
+    if (!device) return demoResponse({ status: "absent" }, 404);
+    return demoResponse(Object.assign({}, device,
+        { secondsSinceLastSeen: demoNow() - device.lastSeen }));
+  }
+  if ((match = path.match(/^\/device\/label\/([0-9A-Fa-f]+)$/))) {
+    const device = demoDevice(match[1]);
+    if (!device) return demoResponse({ status: "absent" }, 404);
+    try { device.label = JSON.parse(options.body).label; } catch (e) {}
+    return demoResponse({ status: "ok" });
+  }
+  if ((match = path.match(/^\/([a-z]+)\/list\/?$/))) {
+    const ids = demoStore.orders.filter(o => o.facility === match[1]).map(o => o.resourceId);
+    return demoResponse({ resourceIdList: ids });
+  }
+  if ((match = path.match(/^\/([a-z]+)\/(interpret|lookup)\/(.+)$/))) {
+    const order = demoStore.orders.find(o => o.facility === match[1] && o.resourceId === match[3]);
+    return order ? demoResponse(order) : demoResponse({ status: "absent" });
+  }
+  if ((match = path.match(/^\/([a-z]+)\/delete\/(.+)$/))) {
+    const index = demoStore.orders.findIndex(o => o.facility === match[1] && o.resourceId === match[2]);
+    if (index < 0) return demoResponse({ status: "absent" });
+    demoStore.orders.splice(index, 1);
+    return demoResponse({ status: "deleted" });
+  }
+  if ((match = path.match(/^\/([a-z]+)\/create\/?$/))) {
+    const facility = match[1];
+    let body;
+    try { body = JSON.parse(options.body); } catch (e) { return demoResponse({ status: "error" }, 400); }
+    const eid = body.eidValue;
+    if (!demoDevice(eid)) {
+      demoStore.devices.push({ eidValue: eid, label: "", firstSeen: demoNow(),
+          lastSeen: demoNow(), lastEvent: "GET EIM PACKAGE REQUEST", rplmn: "",
+          info: {}, profiles: [], euicc: { counterValue: 1, associationToken: 1,
+          consumerEuicc: true, signAlgo: "prime256v1", signPubKeySet: false },
+          euiccType: "GSMA_SGP_32", eimId: demoStore.info.eimId });
+    }
+    const order = { facility: facility, resourceId: demoUuid(), status: "new",
+        timestamp: String(demoNow()), resource: { eidValue: eid, order: body.order },
+        outcome: [], rawData: null, interpretation: null };
+    demoStore.orders.push(order);
+    // the fake eSIM polls a few seconds later and executes the order
+    setTimeout(() => {
+      if (!demoStore.orders.includes(order)) return;
+      order.status = "work";
+      order.timestamp = String(demoNow());
+      demoTouchDevice(eid, "GET EIM PACKAGE REQUEST");
+    }, 4000);
+    setTimeout(() => {
+      if (!demoStore.orders.includes(order)) return;
+      order.status = "done";
+      order.timestamp = String(demoNow());
+      order.outcome = demoOutcome(facility, body.order);
+      demoTouchDevice(eid, facility === "edr" ? "EUICC DATA RESPONSE" : "EUICC PACKAGE RESULT");
+    }, 9000);
+    return demoResponse({ status: "created" }, 303, "/" + facility + "/lookup/" + order.resourceId);
+  }
+  return demoResponse({ status: "error" }, 404);
+}
+
+// Route API calls either to the real eIM REST API or to the demo mock.
+async function apiFetch(url, options) {
+  if (DEMO)
+    return demoApi(url, options);
+  return fetch(url, options);
+}
+
+// Detect whether an eIM backend is answering; fall back to demo mode.
+async function detectBackend() {
+  try {
+    const response = await fetch("/device/list", { cache: "no-store" });
+    if (response.ok) {
+      const body = await response.json();
+      if (body && Array.isArray(body.devices))
+        return; // real backend present
+    }
+  } catch (e) { /* no backend */ }
+  DEMO = true;
+  initDemoStore();
+  document.getElementById("demoBanner").style.display = "";
+}
+
 let eimId = "eIM";
 async function loadInfo() {
   try {
-    const info = await (await fetch("/")).json();
+    const info = await (await apiFetch("/")).json();
     eimId = info.eimId;
     document.getElementById("eimInfo").textContent =
-        "eimId " + info.eimId + " · v" + info.vsn + " · ESipa " + info.esipaIp + ":" + info.esipaPort;
+        "eimId " + info.eimId + " · v" + info.vsn + " · ESipa " + info.esipaIp + ":" +
+        info.esipaPort + (DEMO ? " · DEMO" : "");
     window.eimConfigurationData = info.eimConfigurationData;
   } catch (e) {
     document.getElementById("eimInfo").textContent = "info endpoint unreachable";
@@ -267,7 +475,7 @@ window.addEventListener("hashchange", route);
 async function renderDevicesPage(silent) {
   let devices = [];
   try {
-    devices = (await (await fetch("/device/list")).json()).devices || [];
+    devices = (await (await apiFetch("/device/list")).json()).devices || [];
   } catch (e) { if (silent) return; }
   let rows = "";
   for (const device of devices) {
@@ -311,7 +519,7 @@ function valueItem(label, value) {
 async function editLabel(eid, current) {
   const label = prompt("Custom label for " + eid, current || "");
   if (label === null) return;
-  await fetch("/device/label/" + eid, { method: "POST",
+  await apiFetch("/device/label/" + eid, { method: "POST",
       headers: { "Content-Type": "application/json" }, body: JSON.stringify({ label: label }) });
   renderDevicePage(eid);
 }
@@ -319,7 +527,7 @@ async function editLabel(eid, current) {
 async function renderDevicePage(eid, silent) {
   let device = null;
   try {
-    const response = await fetch("/device/info/" + eid);
+    const response = await apiFetch("/device/info/" + eid);
     if (response.ok) device = await response.json();
   } catch (e) { if (silent) return; }
 
@@ -1044,7 +1252,7 @@ async function createOrder() {
       order = { [facility]: entries.map(entry => entry.op) };
     }
 
-    const response = await fetch("/" + facility + "/create/", {
+    const response = await apiFetch("/" + facility + "/create/", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ eidValue: eid.toUpperCase(), order: order }),
@@ -1176,7 +1384,7 @@ function toggleOrder(key) {
 
 async function deleteOrder(event, facility, resourceId) {
   event.stopPropagation();
-  await fetch("/" + facility + "/delete/" + resourceId);
+  await apiFetch("/" + facility + "/delete/" + resourceId);
   expanded.delete(facility + "/" + resourceId);
   refreshOrders();
 }
@@ -1188,11 +1396,11 @@ async function refreshOrders() {
   for (const facility of FACILITIES) {
     let list;
     try {
-      list = await (await fetch("/" + facility + "/list/")).json();
+      list = await (await apiFetch("/" + facility + "/list/")).json();
     } catch (e) { continue; }
     for (const resourceId of list.resourceIdList || []) {
       try {
-        const detail = await (await fetch("/" + facility + "/interpret/" + resourceId)).json();
+        const detail = await (await apiFetch("/" + facility + "/interpret/" + resourceId)).json();
         detail.facility = facility;
         detail.resourceId = resourceId;
         if (orderEidFilter && (!detail.resource || detail.resource.eidValue !== orderEidFilter))
@@ -1207,8 +1415,11 @@ async function refreshOrders() {
       : '<div class="empty">no orders' + (orderEidFilter ? " for this EID" : "") + " yet</div>";
 }
 
-loadInfo();
-route();
+(async () => {
+  await detectBackend();
+  loadInfo();
+  route();
+})();
 </script>
 </body>
 </html>

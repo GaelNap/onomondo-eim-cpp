@@ -228,7 +228,7 @@ void timer_loop()
 
 // Current schema version, stored in PRAGMA user_version. Bump together
 // with a new case in migrate_schema().
-constexpr int SCHEMA_VERSION = 1;
+constexpr int SCHEMA_VERSION = 2;
 
 static int get_user_version()
 {
@@ -249,8 +249,28 @@ static void migrate_schema()
         throw std::runtime_error("database schema version " + std::to_string(version) +
                                  " is newer than this eIM understands");
     // version 0 -> 1: baseline (the tables created in init()); nothing to do.
-    // Future migrations follow the pattern:
-    //   if (version < 2) { exec("ALTER TABLE euicc ADD COLUMN seqNumber ..."); }
+    if (version < 2) {
+        // v2 (result bookkeeping): the per-eUICC sequence number store
+        // (SGP.32 2.11.2.1/3.3.1; -1 = no result seen yet - note that not
+        // even an eUICC Memory Reset resets the card's counter, SGP.22 3.5)
+        // and the persistent pending-package registry that lets a late
+        // EuiccPackageResult find its order across an eIM restart.
+        bool has_seq = false;
+        {
+            Stmt stmt("SELECT COUNT(*) FROM pragma_table_info('euicc') "
+                      "WHERE name='seqNumber'");
+            if (stmt.step())
+                has_seq = stmt.column_long(0) != 0;
+        }
+        if (!has_seq)
+            exec("ALTER TABLE euicc ADD COLUMN seqNumber INTEGER NOT NULL DEFAULT -1");
+        exec("CREATE TABLE IF NOT EXISTS pending_package ("
+             " eimTransactionId TEXT PRIMARY KEY,"
+             " eidValue TEXT NOT NULL,"
+             " counterValue INTEGER NOT NULL,"
+             " resourceId TEXT NOT NULL,"
+             " createdAt INTEGER NOT NULL)");
+    }
     if (version != SCHEMA_VERSION) {
         exec("PRAGMA user_version = " + std::to_string(SCHEMA_VERSION));
         LOG_NOTICE("    database schema migrated: version ", version, " -> ", SCHEMA_VERSION);
@@ -602,8 +622,8 @@ std::optional<long> euicc_counter_tick(const std::string &eid_value)
 std::optional<Json> euicc_param_get(const std::string &eid_value, const std::string &name)
 {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    Stmt stmt("SELECT counterValue, consumerEuicc, associationToken, signPubKey, signAlgo "
-              "FROM euicc WHERE eidValue=?1");
+    Stmt stmt("SELECT counterValue, consumerEuicc, associationToken, signPubKey, signAlgo, "
+              "seqNumber FROM euicc WHERE eidValue=?1");
     stmt.bind(1, eid_value);
     if (!stmt.step()) {
         LOG_ERROR("eUICC: cannot read eUICC parameter, eID=", eid_value, ", name=", name);
@@ -620,6 +640,8 @@ std::optional<Json> euicc_param_get(const std::string &eid_value, const std::str
         value = stmt.column_text(3);
     else if (name == "signAlgo")
         value = stmt.column_text(4);
+    else if (name == "seqNumber")
+        value = stmt.column_long(5);
     else {
         LOG_ERROR("eUICC: cannot read eUICC parameter, eID=", eid_value, ", name=", name);
         return std::nullopt;
@@ -643,12 +665,14 @@ bool euicc_param_set(const std::string &eid_value, const std::string &name, cons
         sql = "UPDATE euicc SET signPubKey=?1 WHERE eidValue=?2";
     else if (name == "signAlgo")
         sql = "UPDATE euicc SET signAlgo=?1 WHERE eidValue=?2";
+    else if (name == "seqNumber")
+        sql = "UPDATE euicc SET seqNumber=?1 WHERE eidValue=?2";
     else
         return false;
 
     try {
         Stmt stmt(sql);
-        if (name == "counterValue" || name == "associationToken") {
+        if (name == "counterValue" || name == "associationToken" || name == "seqNumber") {
             if (!value.is_number_integer())
                 return false;
             stmt.bind(1, value.get<long>());
@@ -675,6 +699,76 @@ bool euicc_param_set(const std::string &eid_value, const std::string &name, cons
     LOG_INFO("eUICC: writing eUICC parameter, eID=", eid_value, ", name=", name,
              ", value=", value.dump());
     return true;
+}
+
+void pending_package_add(const std::string &eim_transaction_id, const std::string &eid_value,
+                         long counter_value, const std::string &resource_id)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    // One outstanding package per order: a re-polled order is rebuilt with a
+    // fresh eimTransactionId, so drop any earlier row for the same resource.
+    {
+        Stmt del("DELETE FROM pending_package WHERE resourceId=?1");
+        del.bind(1, resource_id);
+        del.step();
+    }
+    Stmt stmt("INSERT OR REPLACE INTO pending_package "
+              "(eimTransactionId, eidValue, counterValue, resourceId, createdAt) "
+              "VALUES (?1, ?2, ?3, ?4, ?5)");
+    stmt.bind(1, eim_transaction_id)
+        .bind(2, eid_value)
+        .bind(3, counter_value)
+        .bind(4, resource_id)
+        .bind(5, static_cast<long>(time(nullptr)));
+    stmt.step();
+}
+
+std::optional<PendingPackage> pending_package_find(const std::string &eim_transaction_id)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Stmt stmt("SELECT eidValue, counterValue, resourceId FROM pending_package "
+              "WHERE eimTransactionId=?1");
+    stmt.bind(1, eim_transaction_id);
+    if (!stmt.step())
+        return std::nullopt;
+    PendingPackage entry;
+    entry.eid_value = stmt.column_text(0);
+    entry.counter_value = stmt.column_long(1);
+    entry.resource_id = stmt.column_text(2);
+    return entry;
+}
+
+void pending_package_remove(const std::string &eim_transaction_id)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Stmt stmt("DELETE FROM pending_package WHERE eimTransactionId=?1");
+    stmt.bind(1, eim_transaction_id);
+    stmt.step();
+}
+
+bool rest_append_outcome(const std::string &resource_id, const Json &entries)
+{
+    // Used for late results (e.g. the rollback follow-up EuiccPackageResult,
+    // SGP.32 3.3.2/5.9.16, which arrives with the same counterValue and an
+    // incremented seqNumber after the order already finished).
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Stmt stmt("SELECT outcome FROM rest WHERE resourceId=?1");
+    stmt.bind(1, resource_id);
+    if (!stmt.step())
+        return false;
+    Json outcome = parse_json_or(stmt.column_text(0), Json::array());
+    if (!outcome.is_array())
+        outcome = Json::array({outcome});
+    if (entries.is_array()) {
+        for (const Json &entry : entries)
+            outcome.push_back(entry);
+    } else {
+        outcome.push_back(entries);
+    }
+    Stmt upd("UPDATE rest SET outcome=?1, timestamp=?2 WHERE resourceId=?3");
+    upd.bind(1, outcome.dump()).bind(2, static_cast<long>(time(nullptr))).bind(3, resource_id);
+    upd.step();
+    return sqlite3_changes(g_db) == 1;
 }
 
 bool has_pending_order(const std::string &eid_value, const std::string &facility)

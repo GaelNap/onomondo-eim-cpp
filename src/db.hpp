@@ -104,6 +104,22 @@ struct DeviceRow {
 // Record ESipa activity of an eUICC: updates lastSeen/lastEvent (and the
 // rPLMN when given) and creates the device entry when the EID is seen for
 // the very first time. Returns true when the device was newly created.
+// A built-and-delivered eUICC package awaiting its result: survives an eIM
+// restart so a late EuiccPackageResult can still find its order.
+struct PendingPackage {
+    std::string eid_value;
+    long counter_value = 0;
+    std::string resource_id;
+};
+
+void pending_package_add(const std::string &eim_transaction_id, const std::string &eid_value,
+                         long counter_value, const std::string &resource_id);
+std::optional<PendingPackage> pending_package_find(const std::string &eim_transaction_id);
+void pending_package_remove(const std::string &eim_transaction_id);
+
+// Append outcome entries to an existing rest resource (late results).
+bool rest_append_outcome(const std::string &resource_id, const Json &entries);
+
 // Whether an order of the given facility is pending (status new or work)
 // for the given EID - used to deduplicate auto-queued refresh orders.
 bool has_pending_order(const std::string &eid_value, const std::string &facility);

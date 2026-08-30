@@ -267,12 +267,29 @@ static void test_psmo_end_to_end(int esipa_port, int rest_port)
         "application/x-gsma-rsp-asn1");
     CHECK(provided && provided->status == 200);
     if (provided) {
-        // ProvideEimPackageResultResponse: empty 'BF50' SEQUENCE
+        // The EPR carried seqNumber 1: the response acknowledges it -
+        // ProvideEimPackageResultResponse { eimAcknowledgements { 1 } }
+        // (SGP.32 5.14.6), values in request order.
         Bytes response_bytes(provided->body.begin(), provided->body.end());
-        CHECK_EQ(binary_to_hex(response_bytes), "BF50023000");
+        CHECK_EQ(binary_to_hex(response_bytes), "BF5006BF5303800101");
     }
 
     // the order is done and carries the result as outcome
+    looked_up = rest_client.Get(location);
+    status = Json::parse(looked_up->body);
+    CHECK_EQ(status["status"], "done");
+    CHECK_EQ(status["outcome"].dump(), R"([{"enableResult":"ok"}])");
+
+    // A REPLAYED EuiccPackageResult (same seqNumber) is discarded but still
+    // acknowledged, and does not disturb the finished order.
+    httplib::Result replayed = esipa_client.Post(
+        "/gsma/rsp2/asn1", headers, std::string(provide_bytes.begin(), provide_bytes.end()),
+        "application/x-gsma-rsp-asn1");
+    CHECK(replayed && replayed->status == 200);
+    if (replayed) {
+        Bytes response_bytes(replayed->body.begin(), replayed->body.end());
+        CHECK_EQ(binary_to_hex(response_bytes), "BF5006BF5303800101");
+    }
     looked_up = rest_client.Get(location);
     status = Json::parse(looked_up->body);
     CHECK_EQ(status["status"], "done");

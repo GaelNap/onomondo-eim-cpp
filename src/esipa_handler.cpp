@@ -461,9 +461,38 @@ HandlerResult handle_provideEimPackageResult(const std::string &pid, const Tlv &
 
 // Handle a single SGP32-PendingNotification alternative (see GSMA SGP.32,
 // section 6.3.2.4).
-void handle_pendingNotification(const std::string &pid, const Tlv &notification,
-                                const Bytes &debug_encoded)
+// Extract the seqNumber from a PendingNotification's NotificationMetadata
+// ('BF2F' -> seqNumber [0]).
+std::optional<int64_t> notification_seq_number(const Tlv &notification)
 {
+    try {
+        std::optional<Tlv> metadata;
+        if (notification.tag == tag::ProfileInstallationResult) {
+            if (auto data = notification.find(tag::ProfileInstallationResultData))
+                metadata = data->find(tag::NotificationMetadata);
+        } else {
+            metadata = notification.find(tag::NotificationMetadata);
+        }
+        if (metadata) {
+            if (auto seq = metadata->find(tag::CTX_0))
+                return seq->as_integer();
+        }
+    } catch (const std::exception &) {
+    }
+    return std::nullopt;
+}
+
+void handle_pendingNotification(const std::string &pid, const Tlv &notification,
+                                const Bytes &debug_encoded, std::vector<int64_t> *acks = nullptr)
+{
+    // SGP.32 5.14.6: everything delivered (and processed or discarded) in a
+    // ProvideEimPackageResult is acknowledged by seqNumber so the eUICC can
+    // remove it. The HandleNotificationEsipa path never acknowledges
+    // (acks == nullptr there).
+    if (acks) {
+        if (std::optional<int64_t> seq = notification_seq_number(notification))
+            acks->push_back(*seq);
+    }
     if (notification.tag == tag::ProfileInstallationResult) {
         Tlv data = notification.get(tag::ProfileInstallationResultData);
         Tlv transaction_id = data.get(tag::CTX_0);
@@ -708,6 +737,18 @@ HandlerResult handle_getEimPackage(const std::string &pid, const Tlv &request)
                 response_alternative =
                     package_error(work->facility == "psmo" ? "badPsmo" : "badEco");
             } else {
+                // Record the BUILT package: its counterValue is what the
+                // result must echo (the global counter may tick further),
+                // and the persistent registry lets a late result find this
+                // order across reconnects and eIM restarts.
+                if (auto built_counter = package_signed->find(tag::CTX_1)) {
+                    db::work_update(pid,
+                                    Json{{"counterValue", built_counter->as_integer()},
+                                         {"eimTransactionId", binary_to_hex(transaction_id)}});
+                    db::pending_package_add(binary_to_hex(transaction_id), eid_hex,
+                                            static_cast<long>(built_counter->as_integer()),
+                                            work->resource_id);
+                }
                 Bytes signature =
                     crypto::sign_euiccPackageSigned(package_signed->encode(), eid_hex);
                 // EuiccPackageRequest ::= [81] SEQUENCE { euiccPackageSigned,
@@ -777,7 +818,7 @@ std::string transactionId_from_euiccPackageResult(const Tlv &package_result_alt)
 // items down to signature checks and the generation of an appropriate
 // outcome for the REST API.
 void handle_euiccPackageResult(const std::string &pid, const Tlv &package_result,
-                               const Bytes &debug_encoded)
+                               const Bytes &debug_encoded, std::vector<int64_t> *acks = nullptr)
 {
     // The 'BF51' wrapper carries one alternative: euiccPackageResultSigned
     // [A0], euiccPackageErrorSigned [A1] or euiccPackageErrorUnsigned [A2].
@@ -787,33 +828,78 @@ void handle_euiccPackageResult(const std::string &pid, const Tlv &package_result
     const Tlv &alternative = alternatives[0];
 
     std::string transaction_id_hex = transactionId_from_euiccPackageResult(alternative);
-    db::WorkItem work = must_pickup(pid, transaction_id_hex);
-    db::device_touch(work.eid_value, "EUICC PACKAGE RESULT");
 
-    if (!crypto::verify_euiccPackageResultSigned(alternative, work.eid_value)) {
-        db::work_finish(pid, procedure_error("euiccSignatureInvalid"),
-                        binary_to_hex(debug_encoded));
+    // Locate the pending package: the live work item first, then the
+    // persistent registry (a late result - e.g. after an eIM restart, or the
+    // rollback follow-up EPR of SGP.32 3.3.2 that arrives with the same
+    // counterValue and an incremented seqNumber after the order finished).
+    std::optional<db::WorkItem> work = db::work_pickup(pid, transaction_id_hex);
+    std::optional<db::PendingPackage> registered;
+    if (!transaction_id_hex.empty())
+        registered = db::pending_package_find(transaction_id_hex);
+    std::string eid_value = work ? work->eid_value
+                                 : (registered ? registered->eid_value : std::string());
+    if (eid_value.empty()) {
+        LOG_NOTICE("EuiccPackageResult matches no work item and no registered package, "
+                   "TransactionId=", transaction_id_hex, ", Pid=", pid);
+        return;
+    }
+    db::device_touch(eid_value, "EUICC PACKAGE RESULT");
+
+    if (!crypto::verify_euiccPackageResultSigned(alternative, eid_value)) {
+        if (work)
+            db::work_finish(pid, procedure_error("euiccSignatureInvalid"),
+                            binary_to_hex(debug_encoded));
         return;
     }
 
-    Json outcome;
-    if (alternative.tag == tag::CTX_C0 /* euiccPackageResultSigned */ ||
-        alternative.tag == tag::CTX_C1 /* euiccPackageErrorSigned */) {
-        std::optional<Tlv> data = alternative.find(tag::SEQUENCE);
+    // Sequence number gate (SGP.32 2.11.2.1 / 3.3.1 step 11): a result whose
+    // seqNumber is not greater than the last processed one is a replay -
+    // discarded, but still acknowledged so the eUICC removes it.
+    std::optional<Tlv> data;
+    std::optional<int64_t> seq_number;
+    if (alternative.tag == tag::CTX_C0 || alternative.tag == tag::CTX_C1) {
+        data = alternative.find(tag::SEQUENCE);
         if (!data)
             throw HandlerError("malformed euiccPackageResult");
+        if (auto seq = data->find(tag::CTX_3))
+            seq_number = seq->as_integer();
+    }
+    if (seq_number) {
+        if (acks)
+            acks->push_back(*seq_number);
+        std::optional<Json> stored = db::euicc_param_get(eid_value, "seqNumber");
+        if (stored && stored->is_number_integer() && *seq_number <= stored->get<long>()) {
+            LOG_NOTICE("Discarding replayed EuiccPackageResult, SeqNumber=", *seq_number,
+                       ", StoredSeqNumber=", stored->get<long>(), ", eID=", eid_value);
+            return; // discarded-but-acked; a live work item stays pending
+        }
+        db::euicc_param_set(eid_value, "seqNumber", Json(*seq_number));
+    }
 
-        // Verify the counterValue reported by the IPAd against our records.
+    Json outcome;
+    if (data) {
+        // Verify the counterValue reported by the IPAd against the counter
+        // recorded for the BUILT package (work item state / registry) - the
+        // global stored counter may have ticked further for a rebuilt or
+        // subsequent package. Fallback: the global counter (legacy).
         bool counter_ok = false;
         std::optional<Tlv> counter_value = data->find(tag::CTX_1);
-        std::optional<Json> counter_eim = db::euicc_param_get(work.eid_value, "counterValue");
-        if (counter_value && counter_eim && counter_eim->is_number_integer() &&
-            counter_value->as_integer() == counter_eim->get<long>()) {
+        std::optional<long> expected;
+        if (work && work->state.is_object() && work->state.contains("counterValue") &&
+            work->state["counterValue"].is_number_integer())
+            expected = work->state["counterValue"].get<long>();
+        else if (registered)
+            expected = registered->counter_value;
+        else if (std::optional<Json> counter_eim = db::euicc_param_get(eid_value, "counterValue");
+                 counter_eim && counter_eim->is_number_integer())
+            expected = counter_eim->get<long>();
+        if (counter_value && expected && counter_value->as_integer() == *expected) {
             counter_ok = true;
-        } else if (counter_value && counter_eim) {
+        } else if (counter_value && expected) {
             LOG_ERROR("invalid euiccPackageResultSigned, counterValue mismatch: ",
                       "CounterValueIpad=", counter_value->as_integer(),
-                      ", CounterValueEim=", counter_eim->dump());
+                      ", CounterValueEim=", *expected);
         }
 
         if (!counter_ok) {
@@ -822,7 +908,7 @@ void handle_euiccPackageResult(const std::string &pid, const Tlv &package_result
         } else if (alternative.tag == tag::CTX_C0) {
             outcome = rest_utils::euiccPackageResultDataSigned_to_outcome(*data);
             // keep the installed profiles shown on the device page current
-            capture_profiles_from_outcome(outcome, work.eid_value);
+            capture_profiles_from_outcome(outcome, eid_value);
         } else {
             std::optional<Tlv> error_code = data->find(tag::INTEGER);
             Json code = error_code ? rest_utils::euicc_package_error_code(error_code->as_integer())
@@ -834,7 +920,15 @@ void handle_euiccPackageResult(const std::string &pid, const Tlv &package_result
         outcome = Json::array({Json{{"euiccPackageErrorCode", "undefinedError"}}});
     }
 
-    db::work_finish(pid, outcome, binary_to_hex(debug_encoded));
+    if (work) {
+        db::work_finish(pid, outcome, binary_to_hex(debug_encoded));
+    } else if (registered) {
+        // Late result: annotate the original order's outcome (e.g. the
+        // rollback follow-up EPR).
+        LOG_NOTICE("Late EuiccPackageResult appended to order ", registered->resource_id,
+                   " (rollback follow-up or post-restart delivery), eID=", eid_value);
+        db::rest_append_outcome(registered->resource_id, outcome);
+    }
 }
 
 // GSMA SGP.32 v1.2, section 2.11.2.3: ProfileDownloadTriggerResult (BF54)
@@ -866,6 +960,11 @@ void handle_profileDownloadTriggerResult(const std::string &pid, const Tlv &resu
 // the v1.0 encoding, so dialect handling is per-arm, not per-message.
 HandlerResult handle_provideEimPackageResult(const std::string &pid, const Tlv &request)
 {
+    // seqNumbers of everything delivered in this call (results and
+    // notifications, processed or discarded) - echoed back as
+    // EimAcknowledgements in request order (SGP.32 5.14.6).
+    std::vector<int64_t> acks;
+
     std::vector<Tlv> alternatives = request.children();
     // v1.2: consume an optional leading eidValue (also a work-item recovery
     // key next to pid/transactionId).
@@ -880,11 +979,11 @@ HandlerResult handle_provideEimPackageResult(const std::string &pid, const Tlv &
     const Tlv &alternative = alternatives[0];
 
     if (alternative.tag == tag::EuiccPackageResult) {
-        handle_euiccPackageResult(pid, alternative, request.encode());
+        handle_euiccPackageResult(pid, alternative, request.encode(), &acks);
     } else if (alternative.tag == tag::SEQUENCE /* ePRAndNotifications */) {
         // Handle the euiccPackageResult first,
         Tlv package_result = alternative.get(tag::EuiccPackageResult);
-        handle_euiccPackageResult(pid, package_result, request.encode());
+        handle_euiccPackageResult(pid, package_result, request.encode(), &acks);
         // then forward the notifications. v1.2 (the 30 arm's second child):
         // notificationList [0] 'A0' = PendingNotificationList directly.
         // v1.0: notificationList [43] 'BF2B' RetrieveNotificationsListResponse
@@ -892,13 +991,13 @@ HandlerResult handle_provideEimPackageResult(const std::string &pid, const Tlv &
         // two dialects deterministically.
         if (std::optional<Tlv> v12_list = alternative.find(tag::CTX_C0)) {
             for (const Tlv &notification : v12_list->children())
-                handle_pendingNotification(pid, notification, request.encode());
+                handle_pendingNotification(pid, notification, request.encode(), &acks);
         } else if (std::optional<Tlv> v10_list =
                        alternative.find(tag::RetrieveNotificationsListResponse)) {
             std::vector<Tlv> list_alternatives = v10_list->children();
             if (list_alternatives.size() == 1 && list_alternatives[0].tag == tag::CTX_C0) {
                 for (const Tlv &notification : list_alternatives[0].children())
-                    handle_pendingNotification(pid, notification, request.encode());
+                    handle_pendingNotification(pid, notification, request.encode(), &acks);
             } else if (list_alternatives.size() == 1 && list_alternatives[0].tag == tag::CTX_1) {
                 LOG_NOTICE("Ipad is reporting a problem to retrieve notifications, ",
                            "NotificationsListResultError=", list_alternatives[0].as_integer(),
@@ -948,7 +1047,7 @@ HandlerResult handle_provideEimPackageResult(const std::string &pid, const Tlv &
             // fetched via eDR actually reach their Notification Receivers.
             if (auto notifications = data_alternative.find(tag::CTX_C0)) {
                 for (const Tlv &notification : notifications->children())
-                    handle_pendingNotification(pid, notification, request.encode());
+                    handle_pendingNotification(pid, notification, request.encode(), &acks);
             }
             // euiccPackageResultList [2] 'A2': orphan EuiccPackageResults.
             // Matching them to their orders needs the persistent
@@ -987,13 +1086,20 @@ HandlerResult handle_provideEimPackageResult(const std::string &pid, const Tlv &
     // ProvideEimPackageResultResponse ::= [80] CHOICE {
     //   eimAcknowledgements [83], emptyResponse SEQUENCE {},
     //   provideEimPackageResultError INTEGER } (v1.2 6.3.2.7).
-    // Until acknowledgements are implemented, answer emptyResponse
-    // 'BF50 30 00' - today's empty-content BF50 is not a valid alternative.
+    // Acknowledge the seqNumbers processed (or discarded) in this call, in
+    // request order, so the eUICC removes the stored results/notifications
+    // (SGP.32 5.14.6) - without acks the card may re-deliver them forever.
     HandlerResult result;
-    result.response =
-        Tlv::make(tag::ProvideEimPackageResultResponse,
-                  std::vector<Tlv>{Tlv::make(tag::SEQUENCE, std::vector<Tlv>{})})
-            .encode();
+    Tlv response_alternative = Tlv::make(tag::SEQUENCE, std::vector<Tlv>{}); // emptyResponse
+    if (!acks.empty()) {
+        std::vector<Tlv> entries;
+        for (int64_t seq : acks)
+            entries.push_back(Tlv::make_integer(tag::CTX_0, seq));
+        response_alternative = Tlv::make(tag::EimAcknowledgements, entries);
+    }
+    result.response = Tlv::make(tag::ProvideEimPackageResultResponse,
+                                std::vector<Tlv>{response_alternative})
+                          .encode();
     return result;
 }
 

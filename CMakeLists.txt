@@ -43,5 +43,8 @@ target_link_libraries(eim_core PUBLIC
 add_executable(onomondo_eim src/main.cpp)
 target_link_libraries(onomondo_eim PRIVATE eim_core)
 
+add_executable(eimopctl tools/eimopctl.cpp)
+target_link_libraries(eimopctl PRIVATE eim_core)
+
 enable_testing()
 add_subdirectory(tests)

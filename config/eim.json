@@ -29,5 +29,6 @@
     "eim_id_type": "oid",
     "eim_fqdn": "eim.local.des.com",
     "eim_tls_trust_cert": "config/demo_eim_ca.crt",
-    "smdp_default_address": "icedemo-testlab.stg.ondemandconnectivity.com"
+    "smdp_default_address": "icedemo-testlab.stg.ondemandconnectivity.com",
+    "rest_json_enable": false
 }

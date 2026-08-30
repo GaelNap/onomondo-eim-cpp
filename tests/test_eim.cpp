@@ -934,6 +934,7 @@ int main()
     cfg.es9p_ssl_disable = true;
     cfg.esipa_port = 0; // pick a free port
     cfg.rest_port = 0;
+    cfg.rest_json_enable = true; // legacy JSON API still covered until removal
     set_config(cfg);
     remove(cfg.db_path.c_str());
     db::init(cfg.db_path);

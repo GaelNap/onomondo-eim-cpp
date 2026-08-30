@@ -369,6 +369,19 @@ void setup_routes(httplib::Server &server)
     // never clashes with the facility routes below.
     op::setup_routes(server);
 
+    // The legacy JSON REST API is deprecated (default off, removed in the
+    // next release) - the operator ASN.1 channel above replaces it. The
+    // web UI and the info page below stay available either way.
+    if (!config().rest_json_enable) {
+        LOG_NOTICE("REST: legacy JSON API disabled (rest_json_enable=false)");
+        server.Get("/ui", handle_ui);
+        server.Get("/demo-data.js", handle_demo_data);
+        server.Get("/", handle_info);
+        return;
+    }
+    LOG_NOTICE("REST: legacy JSON API enabled - it is deprecated and will be "
+               "removed in the next release");
+
     // Note: the device routes must be registered before the generic
     // /{facility}/... routes, cpp-httplib matches in registration order.
     server.Get("/device/list", handle_device_list);

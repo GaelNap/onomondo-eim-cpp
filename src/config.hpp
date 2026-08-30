@@ -89,6 +89,10 @@ struct Config {
     // the live UI).
     long trace_keep = 2000;
     long rest_timeout_noshow = 1800;
+    // Legacy JSON REST API (deprecated, D6): default off; the operator
+    // ASN.1 channel (/op/asn1) and the web UI are always available. This
+    // switch and the JSON API will be removed in the next release.
+    bool rest_json_enable = false;
     long rest_timeout_expired = 86400;
     std::vector<std::string> root_ci_certs;
     std::string db_path = "db/onomondo_eim.db";

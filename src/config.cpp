@@ -71,6 +71,7 @@ Config Config::load(const std::string &path)
     cfg.work_grace = j.value("work_grace", cfg.work_grace);
     cfg.trace_keep = j.value("trace_keep", cfg.trace_keep);
     cfg.rest_timeout_noshow = j.value("rest_timeout_noshow", cfg.rest_timeout_noshow);
+    cfg.rest_json_enable = j.value("rest_json_enable", cfg.rest_json_enable);
     cfg.rest_timeout_expired = j.value("rest_timeout_expired", cfg.rest_timeout_expired);
     if (j.contains("root_ci_certs")) {
         for (const auto &entry : j["root_ci_certs"])

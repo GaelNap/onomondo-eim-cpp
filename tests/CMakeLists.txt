@@ -25,3 +25,9 @@ add_test(NAME test_eim COMMAND test_eim WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 add_executable(test_tls test_tls.cpp)
 target_link_libraries(test_tls PRIVATE eim_core)
 add_test(NAME test_tls COMMAND test_tls WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+# Reference-module cross-check (dev-only python3+asn1tools dependency;
+# SKIPs cleanly when unavailable).
+add_test(NAME crosscheck_asn1 COMMAND python3 ${CMAKE_SOURCE_DIR}/contrib/asn1_crosscheck.py
+         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(crosscheck_asn1 PROPERTIES SKIP_RETURN_CODE 77)

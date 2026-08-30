@@ -36,7 +36,10 @@ constexpr uint32_t CTX_7 = 0x87;
 constexpr uint32_t CTX_8 = 0x88;
 constexpr uint32_t CTX_9 = 0x89;
 constexpr uint32_t CTX_10 = 0x8A;
+constexpr uint32_t CTX_11 = 0x8B;
 constexpr uint32_t CTX_12 = 0x8C;
+constexpr uint32_t CTX_13 = 0x8D;
+constexpr uint32_t CTX_14 = 0x8E;
 constexpr uint32_t CTX_C0 = 0xA0; // [0] constructed
 constexpr uint32_t CTX_C1 = 0xA1;
 constexpr uint32_t CTX_C2 = 0xA2;
@@ -80,12 +83,35 @@ constexpr uint32_t IpaEuiccDataResponse = 0xBF52;     // [82]
 constexpr uint32_t EimAcknowledgements = 0xBF53;      // [83]
 constexpr uint32_t ProfileDownloadTriggerRequest = 0xBF54; // [84]
 constexpr uint32_t ProfileDownloadTriggerResult = 0xBF54;  // [84]
+constexpr uint32_t GetEimConfigurationData = 0xBF55;  // [85] ES10b
+constexpr uint32_t GetCertsRequest = 0xBF56;          // [86] ES10b
 constexpr uint32_t AddInitialEimRequest = 0xBF57;     // [87]
+constexpr uint32_t ProfileRollbackRequest = 0xBF58;   // [88] ES10b
+constexpr uint32_t ImmediateEnableRequest = 0xBF5A;   // [90] ES10b
+constexpr uint32_t EnableEmergencyProfileRequest = 0xBF5B;  // [91] ES10b
+constexpr uint32_t DisableEmergencyProfileRequest = 0xBF5C; // [92] ES10b
+constexpr uint32_t GetConnectivityParameters = 0xBF5F; // [95] ES10b (Annex C;
+                                                       // the printed Annex D
+                                                       // table has an erratum)
+constexpr uint32_t EuiccMemoryResetRequest = 0xBF64;  // [100] ES10b
+constexpr uint32_t SetDefaultDpAddressRequest = 0xBF65; // [101]
+constexpr uint32_t IpaeActivationRequest = 0xBF42;    // [66] device-side
 
-// custom data objects (IPAe applet configuration, see
+// PSMO/eCO result and data-object member tags (SGP32Definitions v1.2)
+constexpr uint32_t IpaMode = 0x90;             // ipaMode [16] in EUICCInfo2
+constexpr uint32_t IotSpecificInfo = 0xB4;     // iotSpecificInfo [20] in EUICCInfo2
+constexpr uint32_t EcallIndication = 0x9F7B;   // ecallIndication [123] ProfileInfo
+constexpr uint32_t FallbackAttribute = 0x9F26; // fallbackAttribute [38] ProfileInfo
+constexpr uint32_t FallbackAllowed = 0x9F67;   // fallbackAllowed [103] ProfileInfo
+
+// vendor data objects (see asn1/VendorExtensions.asn, extracted from
 // asn1/sgp.32-1.2-Final_IPAe_configuration.asn)
+constexpr uint32_t CustomIpaServiceRequest = 0xBF7F;  // [127]
+constexpr uint32_t CustomIpaServiceResponse = 0xBF7F; // [127]
 constexpr uint32_t IpaConfigRequest = 0xEA; // [PRIVATE 10]
 constexpr uint32_t IpaConfigResult = 0xEA;  // [PRIVATE 10]
+constexpr uint32_t VendorSpecificInformation = 0xEB; // [PRIVATE 11]
+constexpr uint32_t ResilienceBehavior = 0xFA; // [PRIVATE 26] vendor config
 
 // SGP.22 data objects (also used within SGP.32 messages)
 constexpr uint32_t EUICCInfo1 = 0xBF20;             // [32]
@@ -102,6 +128,7 @@ constexpr uint32_t ProfileInstallationResult = 0xBF37; // [55]
 constexpr uint32_t AuthenticateServerResponse = 0xBF38; // [56]
 constexpr uint32_t CancelSessionResponse = 0xBF41;  // [65]
 constexpr uint32_t ProfileInfo = 0xE3;              // [PRIVATE 3]
+constexpr uint32_t ProfileNickname = 0x90;          // profileNickname [16] in ProfileInfo
 constexpr uint32_t ProfileState = 0x9F70;           // [112]
 
 } // namespace tag

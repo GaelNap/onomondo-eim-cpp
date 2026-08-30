@@ -449,6 +449,67 @@ static void test_download_flow(int esipa_port, int rest_port)
     smdp_thread.join();
 }
 
+
+// SGP.32 v1.2 6.3.2.6: eimPackageError values for EID validation, and the
+// graceful-degrade rule for unsupported compact messages (never HTTP 500).
+static void test_eid_validation_and_compact_degrade(int esipa_port)
+{
+    httplib::Client client("127.0.0.1", esipa_port);
+    httplib::Headers headers = {{"X-Admin-Protocol", "gsma/rsp/v2.1.0"}};
+    auto post = [&](const Bytes &body) {
+        return client.Post("/gsma/rsp2/asn1", headers,
+                           std::string(body.begin(), body.end()),
+                           "application/x-gsma-rsp-asn1");
+    };
+
+    // Missing eidValue -> eimPackageError missingEid(4).
+    Bytes no_eid = Tlv::make(tag::GetEimPackageRequest, std::vector<Tlv>{}).encode();
+    httplib::Result res = post(no_eid);
+    CHECK(res && res->status == 200);
+    if (res)
+        CHECK_EQ(binary_to_hex(Bytes(res->body.begin(), res->body.end())), "BF4F03020104");
+
+    // Malformed (short) eidValue -> invalidEid(3).
+    Bytes short_eid =
+        Tlv::make(tag::GetEimPackageRequest,
+                  std::vector<Tlv>{Tlv::make(tag::APP_ICCID, hex_to_binary("0102"))})
+            .encode();
+    res = post(short_eid);
+    CHECK(res && res->status == 200);
+    if (res)
+        CHECK_EQ(binary_to_hex(Bytes(res->body.begin(), res->body.end())), "BF4F03020103");
+
+    // Unknown EID with auto-registration disabled -> eidNotFound(2).
+    Config cfg = config();
+    cfg.eid_auto_register = false;
+    set_config(cfg);
+    Bytes unknown =
+        Tlv::make(tag::GetEimPackageRequest,
+                  std::vector<Tlv>{Tlv::make(
+                      tag::APP_ICCID, hex_to_binary("99999999999999999999999999999999"))})
+            .encode();
+    res = post(unknown);
+    CHECK(res && res->status == 200);
+    if (res)
+        CHECK_EQ(binary_to_hex(Bytes(res->body.begin(), res->body.end())), "BF4F03020102");
+    cfg.eid_auto_register = true;
+    set_config(cfg);
+
+    // An unsupported compact PendingNotification inside HandleNotificationEsipa
+    // is skipped gracefully: HTTP 200 with the (empty) response, never a 500.
+    Bytes compact =
+        Tlv::make(tag::HandleNotificationEsipa,
+                  std::vector<Tlv>{Tlv::make(tag::CTX_C0, hex_to_binary("8001AA"))})
+            .encode();
+    res = post(compact);
+    CHECK(res && res->status == 200);
+
+    // Oversized request body is rejected at the HTTP layer.
+    Bytes big(static_cast<size_t>(config().esipa_max_body) + 1024, 0x00);
+    res = post(big);
+    CHECK(res && res->status == 413);
+}
+
 int main()
 {
     Config cfg;
@@ -474,6 +535,7 @@ int main()
     test_card_initialization();
     test_eim_info_endpoint(esipa_port);
     test_esipa_rejects_missing_protocol(esipa_port);
+    test_eid_validation_and_compact_degrade(esipa_port);
     test_psmo_end_to_end(esipa_port, rest_port);
     test_download_flow(esipa_port, rest_port);
 

@@ -123,6 +123,10 @@ void setup_routes(httplib::Server &server)
             return httplib::Server::HandlerResponse::Unhandled;
         });
 
+    // Bound the accepted request body size (IPA->eIM ESipa messages are
+    // small; hostile TLV lengths are additionally caught by Tlv::parse).
+    server.set_payload_max_length(static_cast<size_t>(config().esipa_max_body));
+
     server.Post("/gsma/rsp2/asn1", handle_asn1_request);
     server.Post(R"(/gsma/rsp2/esipa/.*)", handle_json_request);
     server.Get("/", [](const httplib::Request &, httplib::Response &res) {

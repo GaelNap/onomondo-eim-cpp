@@ -592,7 +592,7 @@ std::optional<Tlv> resilience_config_to_asn(const Json &cfg, uint32_t member_tag
         known++;
     }
     if (!behavior.empty())
-        children.push_back(Tlv::make(0xFA, behavior));
+        children.push_back(Tlv::make(tag::ResilienceBehavior, behavior));
     if (cfg.size() != known || children.empty())
         return std::nullopt;
     return Tlv(member_tag, Tlv::make(tag::SEQUENCE, children).value);
@@ -810,7 +810,7 @@ Json profile_info_to_json(const Tlv &profile_info)
     if (auto isdp_aid = profile_info.find(tag::APP_ISDP_AID))
         out["isdpAid"] = binary_to_hex(isdp_aid->value);
     member_or_skip_int(out, "profileState", profile_info, tag::ProfileState, profile_state_name);
-    if (auto nickname = profile_info.find(0x90))
+    if (auto nickname = profile_info.find(tag::ProfileNickname))
         out["profileNickname"] = nickname->as_string();
     if (auto spn = profile_info.find(0x91))
         out["serviceProviderName"] = spn->as_string();
@@ -979,12 +979,12 @@ Json euicc_result_data_to_json(const Tlv &result_data)
     case tag::CTX_12: // rollbackResult
         return Json{{"rollbackResult",
                      named_integer(result_data.as_integer(), {{0, "ok"}, {127, "undefinedError"}})}};
-    case 0x8D: // setFallbackAttributeResult (SGP.32 v1.2)
+    case tag::CTX_13: // setFallbackAttributeResult (SGP.32 v1.2)
         return Json{{"setFallbackAttributeResult",
                      named_integer(result_data.as_integer(),
                                    {{0, "ok"}, {1, "iccidOrAidNotFound"}, {2, "fallbackNotAllowed"},
                                     {3, "fallbackProfileEnabled"}, {127, "undefinedError"}})}};
-    case 0x8E: // unsetFallbackAttributeResult (SGP.32 v1.2)
+    case tag::CTX_14: // unsetFallbackAttributeResult (SGP.32 v1.2)
         return Json{{"unsetFallbackAttributeResult",
                      named_integer(result_data.as_integer(),
                                    {{0, "ok"}, {2, "noFallbackAttribute"},
@@ -1034,7 +1034,7 @@ Json resilience_config_to_json(const Tlv &resilience_config)
         if (auto number = octet_integer(*rollback))
             out["rollbackAfterStatusCount"] = *number;
     }
-    if (auto behavior = resilience_config.find(0xFA)) {
+    if (auto behavior = resilience_config.find(tag::ResilienceBehavior)) {
         if (auto trigger = behavior->find(tag::CTX_1))
             out["triggerFallbackUnreachableEim"] = !trigger->value.empty() &&
                                                    trigger->value[0] != 0;

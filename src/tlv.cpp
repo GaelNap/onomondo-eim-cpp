@@ -46,6 +46,7 @@ Bytes Tlv::encode() const
 
 Tlv Tlv::parse(const Bytes &data, size_t &offset)
 {
+    const size_t start = offset;
     if (offset >= data.size())
         throw std::runtime_error("TLV parse: no data");
 
@@ -74,7 +75,7 @@ Tlv Tlv::parse(const Bytes &data, size_t &offset)
         throw std::runtime_error("TLV parse: indefinite length not supported");
     if (len > 0x80) {
         size_t lenlen = len & 0x7f;
-        if (lenlen > sizeof(size_t) || offset + lenlen > data.size())
+        if (lenlen > sizeof(size_t) || lenlen > data.size() - offset)
             throw std::runtime_error("TLV parse: invalid length of length");
         len = 0;
         for (size_t i = 0; i < lenlen; i++)
@@ -82,13 +83,21 @@ Tlv Tlv::parse(const Bytes &data, size_t &offset)
         offset += lenlen;
     }
 
-    if (offset + len > data.size())
+    // NB: compare against the remaining bytes instead of "offset + len >
+    // data.size()" - a hostile 8-byte length near SIZE_MAX would make the
+    // addition wrap around and bypass the check.
+    if (len > data.size() - offset)
         throw std::runtime_error("TLV parse: truncated value");
 
     Tlv tlv;
     tlv.tag = tag;
     tlv.value.assign(data.begin() + offset, data.begin() + offset + len);
     offset += len;
+    // Keep the original encoding: the input is parsed BER-leniently, but
+    // encode() always produces DER. For a non-minimally-encoded length the
+    // two differ, and anything that verifies a signature over these bytes
+    // must use raw_encoding(), never a re-encode.
+    tlv.raw.assign(data.begin() + start, data.begin() + offset);
     return tlv;
 }
 

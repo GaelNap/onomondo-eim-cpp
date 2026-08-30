@@ -53,6 +53,15 @@ struct Config {
     // Default SM-DP+ address, e.g. used to compose activation codes from a
     // matching ID. Never hardcode an SM-DP+ address in code.
     std::string smdp_default_address;
+    // Auto-register an eUICC on its first GetEimPackageRequest and queue the
+    // card-initialization orders (demo-friendly). When false, an unknown EID
+    // is answered with eimPackageError eidNotFound(2).
+    bool eid_auto_register = true;
+    // Maximum accepted ESipa HTTP request body size in bytes. Enforced at
+    // the HTTP layer only - IPA->eIM messages are small; the large payloads
+    // (BoundProfilePackages) flow eIM->IPA and through Tlv::parse, which
+    // must stay uncapped.
+    long esipa_max_body = 256 * 1024;
     bool es9p_ssl_disable = false;
     std::string eim_cert = "config/sample_eim_cert_nist.crt";
     std::string eim_key = "config/sample_eim_cert_nist.key";

@@ -56,6 +56,8 @@ Config Config::load(const std::string &path)
     cfg.eim_fqdn = j.value("eim_fqdn", cfg.eim_fqdn);
     cfg.eim_tls_trust_cert = j.value("eim_tls_trust_cert", cfg.eim_tls_trust_cert);
     cfg.smdp_default_address = j.value("smdp_default_address", cfg.smdp_default_address);
+    cfg.eid_auto_register = j.value("eid_auto_register", cfg.eid_auto_register);
+    cfg.esipa_max_body = j.value("esipa_max_body", cfg.esipa_max_body);
     cfg.es9p_ssl_disable = j.value("es9p_ssl_disable", cfg.es9p_ssl_disable);
     cfg.eim_cert = j.value("eim_cert", cfg.eim_cert);
     cfg.eim_key = j.value("eim_key", cfg.eim_key);

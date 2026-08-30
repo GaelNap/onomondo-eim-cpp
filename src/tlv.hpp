@@ -33,11 +33,20 @@ public:
 
     uint32_t tag = 0;
     Bytes value;
+    // Original encoding (tag + length + value) as received from the wire.
+    // Empty for TLVs built via the make_*() constructors. parse() reads
+    // BER-leniently while encode() writes DER, so for legal-BER-but-not-DER
+    // input the two differ - signature verification MUST use raw_encoding().
+    Bytes raw;
 
     bool constructed() const;
 
     // Encode this TLV (tag + length + value).
     Bytes encode() const;
+
+    // The received bytes when this TLV was parsed from the wire, or a DER
+    // re-encode for TLVs that were built locally.
+    Bytes raw_encoding() const { return raw.empty() ? encode() : raw; }
 
     // Parse a single TLV from data at the given offset. Advances offset past
     // the parsed TLV. Throws std::runtime_error on malformed input.

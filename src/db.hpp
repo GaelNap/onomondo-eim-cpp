@@ -104,6 +104,9 @@ struct DeviceRow {
 // Record ESipa activity of an eUICC: updates lastSeen/lastEvent (and the
 // rPLMN when given) and creates the device entry when the EID is seen for
 // the very first time. Returns true when the device was newly created.
+// Whether the given EID already exists in the device table.
+bool device_known(const std::string &eid_value);
+
 bool device_touch(const std::string &eid_value, const std::string &event,
                   const std::string &rplmn_hex = "");
 // Merge the given members into the parsed card data of the device.

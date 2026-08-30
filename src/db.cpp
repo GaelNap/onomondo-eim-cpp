@@ -182,14 +182,14 @@ void delete_expired(long timeout)
 // special parameter {"read": true} does not update anything but reports the
 // current parameters as outcome ("read applet parameters" order of the web
 // UI).
-void handle_euicc_param(const std::string &resource_id, const std::string &eid_value,
-                        const Json &param)
+// Handle one parameter of a euicc-facility order and return its outcome
+// entry. The caller accumulates the entries of all parameters into the
+// order outcome (an order with several parameters used to keep only the
+// last parameter's result).
+Json handle_euicc_param(const std::string &eid_value, const Json &param)
 {
-    if (!param.is_object() || param.size() != 1) {
-        rest_set_status(resource_id, "done",
-                        Json::array({Json{{"euiccUpdateResult", "badParamFormat"}}}), "");
-        return;
-    }
+    if (!param.is_object() || param.size() != 1)
+        return Json{{"euiccUpdateResult", "badParamFormat"}};
     auto it = param.begin();
     const std::string name = it.key();
     const Json &value = it.value();
@@ -200,16 +200,11 @@ void handle_euicc_param(const std::string &resource_id, const std::string &eid_v
             if (std::optional<Json> current = euicc_param_get(eid_value, key))
                 parameters[key] = *current;
         }
-        rest_set_status(resource_id, "done",
-                        Json::array({Json{{"appletParameters", parameters}}}), "");
-        return;
+        return Json{{"appletParameters", parameters}};
     }
-    if (euicc_param_set(eid_value, name, value)) {
-        rest_set_status(resource_id, "done", Json::array({Json{{"euiccUpdateResult", "ok"}}}), "");
-    } else {
-        rest_set_status(resource_id, "done", Json::array({Json{{"euiccUpdateResult", "badParam"}}}),
-                        "");
-    }
+    if (euicc_param_set(eid_value, name, value))
+        return Json{{"euiccUpdateResult", "ok"}};
+    return Json{{"euiccUpdateResult", "badParam"}};
 }
 
 void timer_loop()
@@ -230,6 +225,37 @@ void timer_loop()
 }
 
 } // namespace
+
+// Current schema version, stored in PRAGMA user_version. Bump together
+// with a new case in migrate_schema().
+constexpr int SCHEMA_VERSION = 1;
+
+static int get_user_version()
+{
+    Stmt stmt("PRAGMA user_version");
+    if (stmt.step())
+        return static_cast<int>(stmt.column_long(0));
+    return 0;
+}
+
+// Schema migrations: databases created by older eIM versions are upgraded
+// in place. The CREATE TABLE IF NOT EXISTS statements in init() only cover
+// a fresh database; every change to an existing table adds a version step
+// here.
+static void migrate_schema()
+{
+    int version = get_user_version();
+    if (version > SCHEMA_VERSION)
+        throw std::runtime_error("database schema version " + std::to_string(version) +
+                                 " is newer than this eIM understands");
+    // version 0 -> 1: baseline (the tables created in init()); nothing to do.
+    // Future migrations follow the pattern:
+    //   if (version < 2) { exec("ALTER TABLE euicc ADD COLUMN seqNumber ..."); }
+    if (version != SCHEMA_VERSION) {
+        exec("PRAGMA user_version = " + std::to_string(SCHEMA_VERSION));
+        LOG_NOTICE("    database schema migrated: version ", version, " -> ", SCHEMA_VERSION);
+    }
+}
 
 void init(const std::string &db_path)
 {
@@ -293,6 +319,12 @@ void init(const std::string &db_path)
          " associationToken INTEGER NOT NULL,"
          " signPubKey TEXT NOT NULL,"
          " signAlgo TEXT NOT NULL)");
+
+    // Schema migrations. The CREATE TABLE IF NOT EXISTS statements above
+    // only cover a fresh database; every change to an existing table goes
+    // through a PRAGMA user_version step here so that databases created by
+    // older versions upgrade in place.
+    migrate_schema();
 
     // Mark all items that were in state "work" as "done" with an appropriate
     // outcome: their processing was interrupted by a crash/restart of the
@@ -415,8 +447,11 @@ std::optional<WorkItem> work_fetch(const std::string &eid_value, const std::stri
     // Read the next pending REST resource from the rest table and create a
     // related work item. (The euicc facility is handled locally by
     // euicc_setparam and is never dispatched to a remote party.)
+    // Deliver queued orders in creation order (rowid) - without ORDER BY
+    // the sequence would depend on SQLite storage details, which is
+    // directly visible when the operator queues several orders at once.
     Stmt stmt("SELECT resourceId, facility, orderJson FROM rest WHERE eidValue=?1 AND "
-              "status='new' AND facility != 'euicc' LIMIT 1");
+              "status='new' AND facility != 'euicc' ORDER BY rowid LIMIT 1");
     stmt.bind(1, eid_value);
     if (!stmt.step()) {
         LOG_INFO("Work: no work item in database, EidValue=", eid_value, ", Pid=", pid);
@@ -446,9 +481,14 @@ bool work_bind(const std::string &pid, const std::string &transaction_id)
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
 
     // Normal case: the work item is found by its PID and the (new)
-    // transactionId is stored.
+    // transactionId is stored. A work item that already carries a DIFFERENT
+    // binding is never overwritten: on a keep-alive connection a stray
+    // notification (e.g. a ProfileInstallationResult delivered as a
+    // pendingNotification) must not steal the correlation of the order the
+    // connection is currently bound to.
     {
-        Stmt stmt("UPDATE work SET transactionId=?1 WHERE pid=?2");
+        Stmt stmt("UPDATE work SET transactionId=?1 WHERE pid=?2 AND "
+                  "(transactionId='' OR transactionId=?1)");
         stmt.bind(1, transaction_id).bind(2, pid);
         stmt.step();
         if (sqlite3_changes(g_db) == 1) {
@@ -637,6 +677,14 @@ bool euicc_param_set(const std::string &eid_value, const std::string &name, cons
     return true;
 }
 
+bool device_known(const std::string &eid_value)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Stmt stmt("SELECT 1 FROM device WHERE eidValue=?1");
+    stmt.bind(1, eid_value);
+    return stmt.step();
+}
+
 bool device_touch(const std::string &eid_value, const std::string &event,
                   const std::string &rplmn_hex)
 {
@@ -784,8 +832,10 @@ void euicc_setparam()
         euicc_create_if_not_exist(entry.eid_value);
         if (entry.order.is_object() && entry.order.contains("euicc") &&
             entry.order["euicc"].is_array()) {
+            Json outcome = Json::array();
             for (const Json &param : entry.order["euicc"])
-                handle_euicc_param(entry.resource_id, entry.eid_value, param);
+                outcome.push_back(handle_euicc_param(entry.eid_value, param));
+            rest_set_status(entry.resource_id, "done", outcome, "");
         } else {
             rest_set_status(entry.resource_id, "done",
                             Json::array({Json{{"procedureError", "badOrder"}}}), "");

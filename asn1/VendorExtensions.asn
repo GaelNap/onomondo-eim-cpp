@@ -1,0 +1,304 @@
+-- Vendor extensions to SGP32Definitions (reference-only, never compiled).
+--
+-- Extracted verbatim from asn1/sgp.32-1.2-Final_IPAe_configuration.asn (the
+-- vendor-provided combined module). Two families:
+--
+--   * CustomIpaService (BF7F): the interface between the IPAeService applet
+--     and the IPAe applet. The host agent drives it over APDUs; framing is
+--     BF7F { A0 { <arm> } } (the wrapper's untagged CHOICE member takes an
+--     EXPLICIT A0 under automatic tagging). NOTE: arm numbering differs by
+--     direction (storeProfileMetaDataRequest is request arm [37] but result
+--     arm [14]) and the getAndResetIPAdStateChange result tag comment '93'
+--     contradicts the X.690 derivation 'B3' (constructed SEQUENCE) - decode
+--     both.
+--
+--   * IpaConfigRequest/IpaConfigResult (PRIVATE 10, tag EA): the signed
+--     applet-configuration facility carried as vendor arms of
+--     GetEimPackageResponse / EimPackageResult. The vendor module also adds
+--     vendorSpecificInformation [PRIVATE 11] (tag EB) to GetEimPackageRequest.
+--
+-- The official SGP.32 v1.2 module lives in asn1/SGP32Definitions.asn1.
+
+-- Custom IPA Service (interface between IPAeService applet and IPAe applet)
+CustomIpaServiceRequest ::= [127] SEQUENCE { -- Tag ' BF7F', #SupportedForIPAe#
+    customIpaService CustomIpaService -- Tag 'A0'
+}
+CustomIpaServiceResponse ::= [127] SEQUENCE { -- Tag ' BF7F', #SupportedForIPAe#
+    customIpaService CustomIpaServiceResult -- Tag 'A0'
+}
+CustomIpaService ::= CHOICE {
+    resetScp03tSessionKeys [0] NULL, -- Tag '80'
+    customIpaProfileDownload [1] CustomIpaProfileDownloadRequest, -- Tag 'A1'
+    initializeIpae [4] NULL, -- Tag '84'
+    uninitializeIpae [5] NULL, -- Tag '85'
+    getXAdminProtocolVersion [6] NULL, -- Tag '86'
+    getIncomingDataContentType [7] NULL, -- Tag '87'
+    setOutgoingDataContentType [8] HttpHeaderContentType, -- Tag '88'
+    getSmdpTransactionId [9] NULL, -- Tag '89'
+    isEcallActive [11] NULL, -- Tag '8B'
+    isIpaeActive [12] NULL, -- Tag '8C'
+    storeProfileMetaDataRequest [37] StoreMetadataRequest, -- Tag 'BF25'
+    getProfileMetaDataRequest [15] NULL, -- Tag '8F'
+    storeProfileDownloadErrorResult [16] OCTET STRING, -- Tag '90'
+    getProfileDownloadErrorResult [17] NULL, -- Tag '91'
+    swapNoReset [18] NULL, -- Tag '92'
+    getAndResetIPAdStateChange [19] NULL, -- Tag '93'
+    getIpaeAppletVersion [20] NULL, -- Tag '94'
+    sendRefresh [21] OCTET STRING (SIZE(1)), -- Tag '95'
+    readIpaProfileSpecificConfig [22] SEQUENCE { iccid [APPLICATION 26] Iccid OPTIONAL, oneByteTagList [27] OCTET STRING OPTIONAL, twoByteTagList [28] OCTET STRING OPTIONAL}, -- Tag 'B6
+    addOrUpdateIpaProfileSpecificConfig [23] SEQUENCE { iccid [APPLICATION 26] Iccid, config OCTET STRING}, -- Tag 'B7
+    deleteIpaProfileSpecificConfig [24] SEQUENCE { iccid [APPLICATION 26] Iccid, oneByteTagList [27] OCTET STRING OPTIONAL, twoByteTagList [28] OCTET STRING OPTIONAL}, -- Tag 'B8
+    verifyEimSignature [25] SEQUENCE { eimId [0] UTF8String (SIZE(1..128)), message OCTET STRING, signature OCTET STRING} -- Tag 'B9
+}
+CustomIpaServiceResult ::= CHOICE {
+    resetScp03tSessionKeys [0] CustomIpaServiceResultCode, -- Tag '80'
+    customIpaProfileDownload [1] CustomIpaProfileDownloadResult, -- Tag 'A1'
+    initializeIpae [4] CustomIpaServiceResultCode, -- Tag '84'
+    uninitializeIpae [5] CustomIpaServiceResultCode, -- Tag '85'
+    getXAdminProtocolVersion [6] UTF8String, -- Tag '86'
+    getIncomingDataContentType [7] HttpHeaderContentType, -- Tag '87'
+    setOutgoingDataContentType [8] CustomIpaServiceResultCode, -- Tag '88'
+    getSmdpTransactionId [9] OCTET STRING (SIZE(1..16)), -- Tag '89'
+    isEcallActive [11] BOOLEAN, -- Tag '8B'
+    isIpaeActive [12] BOOLEAN, -- Tag '8C'
+    storeProfileMetaDataRequest [14] CustomIpaServiceResultCode, -- Tag '8E'
+    getProfileMetaDataRequest [15] CustomIpaServiceStoreMetadataRequest, -- Tag 'AF'
+    storeProfileDownloadErrorResult [16] CustomIpaServiceResultCode, -- Tag '90'
+    getProfileDownloadErrorResult [17] OCTET STRING, -- Tag '91'
+    swapNoReset [18] CustomIpaServiceResultCode, -- Tag '92'
+    getAndResetIPAdStateChange [19] CustomGetAndResetIPAdStateChange, -- Tag '93'
+    getIpaeAppletVersion[20] OCTET STRING (SIZE(2)), -- Tag '94'
+    sendRefresh [21] OCTET STRING (SIZE(2)), -- Tag '95'
+    readIpaProfileSpecificConfig [22] OCTET STRING, -- Tag '96
+    addOrUpdateIpaProfileSpecificConfig [23] CustomIpaServiceResultCode, -- Tag '97
+    deleteIpaProfileSpecificConfig [24] CustomIpaServiceResultCode, -- Tag '98
+    verifyEimSignature [25] CustomIpaServiceResultCode -- Tag '99 return magicOk(85) instead ok(0)
+}
+CustomIpaProfileDownloadRequest ::= SEQUENCE {
+    command OCTET STRING, -- Tag '80'
+    blockNumber INTEGER, -- Tag '81'
+    lastBlock NULL OPTIONAL -- Tag '82'
+}
+CustomIpaProfileDownloadResult ::= SEQUENCE {
+    profileInstallationResult [55] ProfileInstallationResult OPTIONAL
+}
+CustomGetAndResetIPAdStateChange ::= SEQUENCE {
+    stateChangeCause INTEGER,
+    eimId [0] UTF8String (SIZE(1..128)) OPTIONAL
+}
+CustomIpaServiceStoreMetadataRequest ::= SEQUENCE {
+    storeMetadataRequest [37] StoreMetadataRequest -- Tag 'BF25
+}
+CustomIpaServiceResultCode ::= INTEGER {
+    ok(0),
+    functionNotSupported(1),
+    magicOk(85), -- 55 for secure execution
+    undefinedError(127)
+}
+HttpHeaderContentType ::= INTEGER {
+    contentTypeUnkown(0),
+    contentTypeASN1(1),
+    contentTypeJSON(2)
+}
+
+  -- 2.11.1.1  EuiccPackageRequest
+
+  -- duplicate of EuiccPackageRequest to be seen as dedicated PDU type in OSS
+  EuiccPackageRequestCopy ::= EuiccPackageRequest
+
+  -- custom IPAe
+
+  -- ReasonForPollingType is intended to be used only by VendorSpecificExtension
+--  ReasonForPollingType ::= SEQUENCE {
+--    pollingAtPowerOn [1] BOOLEAN OPTIONAL,
+--    pollingAtMCCChange [2] BOOLEAN OPTIONAL,
+--    pollingAtMNCChange [3] BOOLEAN OPTIONAL,
+--    pollingAtImeiChange[4] BOOLEAN OPTIONAL,
+--    pollingAtRegularPeriod [5] BOOLEAN OPTIONAL,
+--    pollingAtFallback[6] BOOLEAN OPTIONAL,
+--    pollingAtDeviceTrigViaApdu [7] BOOLEAN OPTIONAL,
+--    pollingAtDeviceTrigViaStk[8] BOOLEAN OPTIONAL,
+--    pollingAtRemoteTrig [9] BOOLEAN OPTIONAL
+--  }
+
+  -- duplicate of ReasonForPollingType to be seen as dedicated PDU type in OSS
+  ReasonForPollingTypeCopy ::= ReasonForPollingType
+
+  -- New custom request added to manage IPA configuration
+  -- custom request managed at IPA level only
+  IpaConfigRequest ::= [PRIVATE 10] SEQUENCE { -- Tag EA
+    ipaConfigRequestSigned  IpaConfigRequestSigned,
+    eimSignature [APPLICATION 55] OCTET STRING -- Tag '5F37'
+  }
+
+  -- duplicate of IpaConfigRequest: to be seen as dedicated PDU type in OSS
+  IpaConfigRequestCopy ::= IpaConfigRequest
+
+  -- IPA retrieve eIM configuration data using eimId, error if not registered
+  -- IPA SHALL check the eIM signature, error if not valid
+  -- IPA SHALL check the EID, error if not match
+  -- IPA SHALL repeat the eIM transaction ID in the result
+  IpaConfigRequestSigned ::= SEQUENCE {
+    eimId [0] UTF8String (SIZE(1..128)),
+    eidValue [APPLICATION 26] Octet16, -- Tag '5A'
+    eimTransactionId [2] TransactionId OPTIONAL,
+    ipaConfigOperation IpaConfigOperation
+  }
+
+  -- Group all read operation
+  ReadIpaConfigOperation ::= CHOICE {
+    readIpaConfig [1] SEQUENCE {},
+    readDefaultProfileConfig [3] SEQUENCE {},
+    readSpecificProfileConfig [5] SEQUENCE { iccid [APPLICATION 26] Iccid}
+  }
+
+  ResilienceBehavior ::= SEQUENCE {
+    triggerFallbackUnreachableEim [1] BOOLEAN OPTIONAL,
+    triggerRollbackUnreachableEim [2] BOOLEAN OPTIONAL,
+    fallbackMechanismType [3] Octet1 OPTIONAL, -- '00': fallback attribute as defined in SGP32, '01': round robin
+    ignoreNSEDuringMonitoring [4] Octet1 OPTIONAL -- '00': Disabled, '01'-'FF': Number of normal services to ignore before exiting fallback mechanism
+  }
+
+  -- OPTIONAL fields to update only one parameter
+  IpaConfigurationData ::= SEQUENCE {
+    connectionRetries [PRIVATE 1]  Octet1 OPTIONAL, -- Tag 'C1' element
+    smartRetryDelay [PRIVATE 2]  Octet2 OPTIONAL -- Tag 'C2' element, different notion in the TAC V2 applet SRS
+  }
+
+  PollingConfigData ::= SEQUENCE {
+    pollingType [PRIVATE 16] ReasonForPollingType, -- Tag 'F0', trigger flags mask
+    regularPollingPeriod [PRIVATE 17] Octet2 OPTIONAL, -- Tag 'D1', considering 2 bytes used for encoding
+    pollingInterval [PRIVATE 18] OctetTo16 OPTIONAL, -- Tag 'D2', considering 2 bytes used for encoding
+    pollingAfterStatusCountAtPowerToPLI [PRIVATE 19] Octet2 OPTIONAL, -- Tag 'D3', considering 2 bytes used for encoding, not present in the TAC V2 Applet SRS
+    pollingAfterStatusCountAtPowerOn [PRIVATE 20] Octet2 OPTIONAL, -- Tag 'D4', considering 2 bytes used for encoding, not present in the TAC V2 Applet SRS
+    pollingAfterPowerOnCount [PRIVATE 21] Octet2 OPTIONAL, -- Tag 'D5', considering 2 bytes used for encoding
+    pollingAfterStatusCountAtMccChange [PRIVATE 22] Octet2 OPTIONAL, -- Tag 'D6', considering 2 bytes used for encoding, not present in the TAC V2 Applet SRS
+    pollingAfterStatusCountAtMncChange [PRIVATE 23] Octet2 OPTIONAL -- Tag 'D7', considering 2 bytes used for encoding, not present in the TAC V2 Applet SRS
+  }
+
+  ResilienceConfigData ::= SEQUENCE {
+    fallbackAfterStatusCount [PRIVATE 24] Octet2 OPTIONAL, -- Tag 'D8' element
+    rollbackAfterStatusCount [PRIVATE 25] Octet2 OPTIONAL, -- Tag 'D9' element, merged with fallback after status count ('D8') in TAC V2 Applet SRS
+    resilienceBehavior [PRIVATE 26] ResilienceBehavior OPTIONAL -- Tag 'FA' element, different notion in the TAC V2 Applet SRS
+  }
+
+  -- Part of IPAe Install Parameter
+
+  -- duplicate of IPAeInstallParameterDefaultConfiguration to be seen as dedicated PDU type in OSS
+  IPAeInstallParameterDefaultConfigurationCopy ::= IPAeInstallParameterDefaultConfiguration
+
+  IPAeInstallParameterDefaultConfiguration ::= [PRIVATE 2] SEQUENCE { -- Force tag 'E2'
+    pollingConfigData PollingConfigData OPTIONAL,
+    resilienceConfigData ResilienceConfigData OPTIONAL,
+    ipaConfigurationData IpaConfigurationData OPTIONAL
+  }
+
+  -- Group all write operation
+  WriteIpaConfigOperation ::= CHOICE {
+    writeIpaConfig [2] IpaConfigurationData,
+    writeDefaultProfileConfig [4] IpaProfileConfigData,
+    addOrUpdateSpecificProfileConfig [6] SEQUENCE {
+      iccid [APPLICATION 26] Iccid,
+      specificProfileConfigData IpaProfileConfigData
+    },
+    deleteSpecificProfileConfig [7] SEQUENCE { iccid [APPLICATION 26] Iccid}
+  }
+
+  -- allow to submit several read/write operation in same request
+  IpaConfigOperation ::= CHOICE {
+    readOperationList SEQUENCE OF ReadIpaConfigOperation,
+    writeOperationList SEQUENCE OF WriteIpaConfigOperation
+  }
+
+  -- OPTIONAL fields to update only one parameter
+  IpaProfileConfigData ::= SEQUENCE {
+    pollingConfig PollingConfigData OPTIONAL,
+    resilienceConfig ResilienceConfigData OPTIONAL
+  }
+
+  ReadIpaConfigResult ::= CHOICE {
+    ipaConfigurationData IpaConfigurationData,
+      errorCode INTEGER {
+      undefinedError(127)
+    }
+  }
+
+  ReadDefaultProfileConfigResult ::= CHOICE {
+    defaultProfileConfigurationData IpaProfileConfigData,
+      errorCode INTEGER {
+      undefinedError(127)
+    }
+  }
+
+  ReadSpecificProfileConfigResult ::= CHOICE {
+    specificProfileConfigurationData IpaProfileConfigData,
+    errorCode INTEGER {
+      iccidOrAidNotFound(1),
+      undefinedError(127)
+    }
+  }
+
+  WriteIpaConfigResult ::= CHOICE {
+    ipaConfigurationData IpaConfigurationData, -- merged configuration
+    errorCode INTEGER {
+      undefinedError(127)
+    }
+  }
+
+  WriteDefaultProfileConfigResult ::= CHOICE {
+    defaultProfileConfigData IpaProfileConfigData, -- merged configuration
+    errorCode INTEGER {
+      undefinedError(127)
+    }
+  }
+
+  AddOrUpdateSpecificProfileConfigResult ::= CHOICE {
+    specificProfileConfigData IpaProfileConfigData, -- merged configuration
+    errorCode INTEGER {
+      iccidOrAidNotFound(1),
+      undefinedError(127)
+    }
+  }
+
+  DeleteSpecificProfileConfigResult  ::= CHOICE {
+    ok NULL,
+    errorCode INTEGER {
+      iccidOrAidNotFound(1),
+      undefinedError(127)
+    }
+  }
+
+  IpaConfigResultData ::= CHOICE {
+    readIpaConfigResult [1] ReadIpaConfigResult,
+    writeIpaConfigResult [2] WriteIpaConfigResult,
+    readDefaultProfileConfigResult [3] ReadDefaultProfileConfigResult,
+    writeDefaultProfileConfigResult [4] WriteDefaultProfileConfigResult,
+    readSpecificProfileConfig [5] ReadSpecificProfileConfigResult,
+    addOrUpdateSpecificProfileConfig [6] AddOrUpdateSpecificProfileConfigResult,
+    deleteSpecificProfileConfig [7] DeleteSpecificProfileConfigResult
+  }
+
+  IpaConfigSuccessResult ::= SEQUENCE {
+    eimTransactionId [0] TransactionId OPTIONAL,
+    ipaConfigResultDataList SEQUENCE OF IpaConfigResultData
+  }
+
+  IpaConfigResultErrorCode ::= INTEGER {
+    eimNotFound(1),
+    eimSignatureInvalid(2),
+    invalidEid(3),
+    ecallActive(104),
+    undefinedError(127)
+  }
+
+  IpaConfigErrorResult ::= SEQUENCE {
+    eimTransactionId [0] TransactionId OPTIONAL,
+    errorCode IpaConfigResultErrorCode
+  }
+
+  IpaConfigResultCopy ::= IpaConfigResult
+
+  IpaConfigResult ::= [PRIVATE 10] CHOICE { -- Tag 'EA'
+    ipaConfigSuccessResult IpaConfigSuccessResult,
+    ipaConfigErrorResult IpaConfigErrorResult
+  }

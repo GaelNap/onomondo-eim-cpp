@@ -112,6 +112,42 @@ static void test_eim_configuration_data()
     CHECK_EQ(binary_to_hex(list.value), single_hex);
 }
 
+
+static void test_verify_over_received_bytes()
+{
+    // A card may emit legal-BER-but-not-DER encodings; the signature covers
+    // the bytes it SENT, so verification must use the received encoding and
+    // not a DER re-encode (which would fail as an invalid signature).
+    CHECK(db::euicc_param_set(EID_HEX, "consumerEuicc", false));
+
+    Tlv package_signed = Tlv::make(tag::SEQUENCE, std::vector<Tlv>{
+                                                      Tlv::make_string(tag::CTX_0, "eIM"),
+                                                      Tlv::make_integer(tag::CTX_1, 7),
+                                                  });
+    // Re-encode the SEQUENCE with a non-minimal (long form) length.
+    Bytes der = package_signed.encode();
+    Bytes non_minimal;
+    non_minimal.push_back(0x30);
+    non_minimal.push_back(0x81);
+    non_minimal.push_back(static_cast<uint8_t>(der.size() - 2));
+    non_minimal.insert(non_minimal.end(), der.begin() + 2, der.end());
+
+    // The "eUICC" signs exactly the bytes it sends.
+    Bytes signature = crypto::sign_euiccPackageSigned(non_minimal, EID_HEX);
+    Tlv sig_tlv = Tlv::make(tag::APP_SIGNATURE, signature);
+    Bytes alt_content = non_minimal;
+    Bytes sig_enc = sig_tlv.encode();
+    alt_content.insert(alt_content.end(), sig_enc.begin(), sig_enc.end());
+    Bytes alt_encoded = Tlv(tag::CTX_C0, alt_content).encode();
+
+    Tlv received = Tlv::parse_all(alt_encoded);
+    // Sanity: the parsed data child re-encodes differently than received.
+    Tlv data_child = received.get(tag::SEQUENCE);
+    CHECK(data_child.encode() != data_child.raw_encoding());
+    // ... and verification still succeeds because it uses the raw bytes.
+    CHECK(crypto::verify_euiccPackageResultSigned(received, EID_HEX));
+}
+
 int main()
 {
     Config cfg;
@@ -124,6 +160,7 @@ int main()
     test_der_plain_roundtrip();
     test_association_token();
     test_sign_and_verify();
+    test_verify_over_received_bytes();
     test_eim_configuration_data();
 
     db::shutdown();

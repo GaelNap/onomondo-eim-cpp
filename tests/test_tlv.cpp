@@ -105,9 +105,68 @@ static void test_malformed()
     CHECK(threw);
 }
 
+
+static void test_hostile_lengths()
+{
+    // A hostile 8-byte length near SIZE_MAX must be rejected, not wrap the
+    // offset+len overflow check and read out of bounds.
+    Bytes hostile = hex_to_binary("0488FFFFFFFFFFFFFFFF");
+    bool threw = false;
+    try {
+        Tlv::parse_all(hostile);
+    } catch (const std::exception &) {
+        threw = true;
+    }
+    CHECK(threw);
+
+    // Length-of-length longer than size_t is rejected.
+    Bytes lenlen = hex_to_binary("04890101010101010101FF");
+    threw = false;
+    try {
+        Tlv::parse_all(lenlen);
+    } catch (const std::exception &) {
+        threw = true;
+    }
+    CHECK(threw);
+
+    // Truncated value is rejected.
+    Bytes truncated = hex_to_binary("040401");
+    threw = false;
+    try {
+        Tlv::parse_all(truncated);
+    } catch (const std::exception &) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
+static void test_ber_non_minimal_raw_encoding()
+{
+    // Legal BER, not DER: '04 81 03 AABBCC' uses the long length form for a
+    // 3-byte value. parse() accepts it, encode() re-writes minimal DER, and
+    // raw_encoding() preserves the received bytes - the difference is what
+    // signature verification must be careful about.
+    Bytes ber = hex_to_binary("048103AABBCC");
+    Tlv parsed = Tlv::parse_all(ber);
+    CHECK_EQ(binary_to_hex(parsed.value), "AABBCC");
+    CHECK_EQ(binary_to_hex(parsed.encode()), "0403AABBCC");         // DER
+    CHECK_EQ(binary_to_hex(parsed.raw_encoding()), "048103AABBCC"); // as received
+
+    // A locally built TLV has no raw bytes; raw_encoding() falls back to DER.
+    Tlv built = Tlv::make(tag::OCTET_STRING, hex_to_binary("AABBCC"));
+    CHECK_EQ(binary_to_hex(built.raw_encoding()), "0403AABBCC");
+
+    // Children parsed out of a constructed value keep their raw slices too.
+    Bytes outer = hex_to_binary("3006048103AABBCC");
+    Tlv seq = Tlv::parse_all(outer);
+    CHECK_EQ(binary_to_hex(seq.children()[0].raw_encoding()), "048103AABBCC");
+}
+
 int main()
 {
     test_parse_encode_roundtrip();
+    test_hostile_lengths();
+    test_ber_non_minimal_raw_encoding();
     test_long_length();
     test_multibyte_tags();
     test_integers();

@@ -288,7 +288,10 @@ bool verify_euiccPackageResultSigned(const Tlv &euicc_package_result_alt,
         std::optional<Tlv> sign = euicc_package_result_alt.find(tag::APP_SIGNATURE);
         if (!data || !sign)
             return false;
-        Bytes message = data->encode();
+        // The eUICC signed the bytes it sent - verify over the received
+        // encoding, not a DER re-encode (a legal-BER-but-not-DER length
+        // would otherwise fail as an invalid signature).
+        Bytes message = data->raw_encoding();
         Bytes token_tlv = enc_association_token(token->get<long>());
         message.insert(message.end(), token_tlv.begin(), token_tlv.end());
         return verify_signature(message, sign->value, eid_hex);

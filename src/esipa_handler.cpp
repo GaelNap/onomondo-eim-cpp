@@ -6,6 +6,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "config.hpp"
 #include "crypto_utils.hpp"
 #include "db.hpp"
 #include "es9p_client.hpp"
@@ -96,9 +97,9 @@ void capture_ipa_euicc_data(const Tlv &ipa_euicc_data, const std::string &eid_he
             patch["cardVersion"] = version_str(firmware->value);
         if (auto sas = euicc_info2->find(tag::UTF8STRING))
             patch["sasAccreditationNumber"] = sas->as_string();
-        if (auto ipa_mode = euicc_info2->find(0x90))
+        if (auto ipa_mode = euicc_info2->find(tag::IpaMode))
             patch["ipaMode"] = ipa_mode->as_integer() == 1 ? "IPAe" : "IPAd";
-        if (auto iot_info = euicc_info2->find(0xB4)) {
+        if (auto iot_info = euicc_info2->find(tag::IotSpecificInfo)) {
             // IoTSpecificInfo ::= SEQUENCE { iotVersion [0] SEQUENCE OF
             // VersionType }: the first entry is the SGP.32 version
             // supported by the eUICC (aka the IPA version).
@@ -291,8 +292,17 @@ HandlerResult handle_authenticateClient(const std::string &pid, const Tlv &reque
             throw HandlerError("cannot finish work item");
     } else {
         // IPA Capability "minimizeEsipaBytes" (optional) is not supported by
-        // this eIM
-        throw HandlerError("unsupported message type \"compactAuthenticateResponseOk\"");
+        // this eIM. Answer with the function's error alternative instead of
+        // failing the HTTP exchange - a stray compact message must never
+        // kill the session (SGP.32 graceful-degrade, see doc/conformance.md).
+        LOG_NOTICE("Unsupported compactAuthenticateResponseOk (minimizeEsipaBytes), Pid=", pid);
+        db::work_finish(pid, procedure_error("unsupportedCompactFormat"),
+                        binary_to_hex(request.encode()));
+        HandlerResult result;
+        Tlv error = Tlv::make_integer(tag::CTX_2, 127); // authenticateClientErrorEsipa
+        result.response =
+            Tlv::make(tag::AuthenticateClientResponseEsipa, std::vector<Tlv>{error}).encode();
+        return result;
     }
 
     // The ES9+ AuthenticateServerResponse ('BF38' tagged CHOICE with the
@@ -345,8 +355,15 @@ HandlerResult handle_getBoundProfilePackage(const std::string &pid, const Tlv &r
 
     if (alternative.tag == tag::CTX_C2 /* compactDownloadResponseOk */) {
         // IPA Capability "minimizeEsipaBytes" (optional) is not supported by
-        // this eIM
-        throw HandlerError("unsupported message type \"compactDownloadResponseOk\"");
+        // this eIM - degrade gracefully instead of failing the session.
+        LOG_NOTICE("Unsupported compactDownloadResponseOk (minimizeEsipaBytes), Pid=", pid);
+        db::work_finish(pid, procedure_error("unsupportedCompactFormat"),
+                        binary_to_hex(request.encode()));
+        HandlerResult result;
+        Tlv error = Tlv::make_integer(tag::CTX_1, 127); // getBoundProfilePackageErrorEsipa
+        result.response =
+            Tlv::make(tag::GetBoundProfilePackageResponseEsipa, std::vector<Tlv>{error}).encode();
+        return result;
     }
     if (alternative.tag == tag::CTX_C1 /* downloadResponseError */) {
         if (!db::work_finish(pid, procedure_error("downloadResponseError"),
@@ -396,8 +413,15 @@ HandlerResult handle_cancelSession(const std::string &pid, const Tlv &request)
     const Tlv &alternative = alternatives[0];
     if (alternative.tag == tag::CTX_C2 /* compactCancelSessionResponseOk */) {
         // IPA Capability "minimizeEsipaBytes" (optional) is not supported by
-        // this eIM
-        throw HandlerError("unsupported message type \"compactCancelSessionResponseOk\"");
+        // this eIM - degrade gracefully instead of failing the session.
+        LOG_NOTICE("Unsupported compactCancelSessionResponseOk (minimizeEsipaBytes), Pid=", pid);
+        db::work_finish(pid, procedure_error("unsupportedCompactFormat"),
+                        binary_to_hex(request.encode()));
+        HandlerResult result;
+        Tlv error = Tlv::make_integer(tag::CTX_1, 127); // cancelSessionError
+        result.response =
+            Tlv::make(tag::CancelSessionResponseEsipa, std::vector<Tlv>{error}).encode();
+        return result;
     }
     bool response_ok = alternative.tag == tag::CTX_C0 /* cancelSessionResponseOk */;
 
@@ -474,9 +498,13 @@ void handle_pendingNotification(const std::string &pid, const Tlv &notification,
         return;
     }
     // IPA Capability "minimizeEsipaBytes" (optional) is not supported by
-    // this eIM
-    throw HandlerError("unsupported message type \"compactProfileInstallationResult\" / "
-                       "\"compactOtherSignedNotification\"");
+    // this eIM: a compact notification cannot be restored to its full form
+    // (the eIM lacks the session data the restore needs), so it is logged
+    // and skipped - never answered with an HTTP error that would abort the
+    // whole exchange.
+    (void)debug_encoded;
+    LOG_NOTICE("Skipping unsupported compact PendingNotification "
+               "(minimizeEsipaBytes), Tag=", notification.tag, ", Pid=", pid);
 }
 
 // GSMA SGP.32, section 6.3.2.4
@@ -524,8 +552,31 @@ HandlerResult handle_getEimPackage(const std::string &pid, const Tlv &request)
     // should perform an update of its local records (eUICC data request,
     // listProfileInfo PSMO etc...). This is a feature that this eIM does not
     // support yet.
-    Tlv eid_value = request.get(tag::APP_ICCID);
-    std::string eid_hex = binary_to_hex(eid_value.value);
+    // EID validation (SGP.32 v1.2 6.3.2.6 eimPackageError values): absent ->
+    // missingEid(4), wrong size -> invalidEid(3), unknown while
+    // auto-registration is off -> eidNotFound(2).
+    auto eim_package_error = [](int64_t code) {
+        HandlerResult result;
+        result.response = Tlv::make(tag::GetEimPackageResponse,
+                                    std::vector<Tlv>{Tlv::make_integer(tag::INTEGER, code)})
+                              .encode();
+        return result;
+    };
+    std::optional<Tlv> eid_value = request.find(tag::APP_ICCID);
+    if (!eid_value) {
+        LOG_NOTICE("GetEimPackageRequest without eidValue, Pid=", pid);
+        return eim_package_error(4); // missingEid
+    }
+    if (eid_value->value.size() != 16) {
+        LOG_NOTICE("GetEimPackageRequest with malformed eidValue, Pid=", pid);
+        return eim_package_error(3); // invalidEid
+    }
+    std::string eid_hex = binary_to_hex(eid_value->value);
+    if (!config().eid_auto_register && !db::device_known(eid_hex)) {
+        LOG_NOTICE("GetEimPackageRequest from unknown EID ", eid_hex,
+                   " (eid_auto_register=false), Pid=", pid);
+        return eim_package_error(2); // eidNotFound
+    }
 
     // Track the device activity. When the EID is seen for the very first
     // time, the eUICC is unknown on eIM side: queue the card initialization
@@ -571,9 +622,9 @@ HandlerResult handle_getEimPackage(const std::string &pid, const Tlv &request)
             db::work_bind(pid, binary_to_hex(transaction_id));
             std::optional<Tlv> package_signed =
                 work->facility == "psmo"
-                    ? rest_utils::psmo_order_to_euiccPackageSigned(work->order, eid_value.value,
+                    ? rest_utils::psmo_order_to_euiccPackageSigned(work->order, eid_value->value,
                                                                    transaction_id)
-                    : rest_utils::eco_order_to_euiccPackageSigned(work->order, eid_value.value,
+                    : rest_utils::eco_order_to_euiccPackageSigned(work->order, eid_value->value,
                                                                   transaction_id);
             if (!package_signed) {
                 response_alternative =
@@ -602,7 +653,7 @@ HandlerResult handle_getEimPackage(const std::string &pid, const Tlv &request)
             db::work_bind(pid, binary_to_hex(transaction_id));
             std::optional<Tlv> request_signed =
                 rest_utils::ipaconfig_order_to_ipaConfigRequestSigned(work->order,
-                                                                      eid_value.value,
+                                                                      eid_value->value,
                                                                       transaction_id);
             if (!request_signed) {
                 response_alternative = package_error("badIpaConfig");

@@ -1,6 +1,11 @@
 REST API
 --------
 
+> **DEPRECATED**: the JSON REST API is disabled by default
+> (`rest_json_enable: false`) and will be removed in the next release. Use
+> the operator ASN.1 channel instead - see
+> [operator_api.md](operator_api.md).
+
 The REST API offered by onomondo-eim is a powerful interface to manage a fleet of eUICCs. The REST API lets the user
 trigger profile downloads and offers full access to all PSMOs and eCOs that are specified in GSMA SGP.32.
 

@@ -8,10 +8,20 @@ It is served by the REST API server:
 http://<rest_ip>:<rest_port>/ui        (default: http://127.0.0.1:8080/ui)
 ```
 
-The page is a single self contained HTML file (`webui/index.html`, location
-configurable via the `webui_path` configuration parameter) and talks to the
-regular REST API of the eIM, so everything shown in the UI can also be done
-with plain HTTP requests (see [REST API](rest_api.md)).
+The page (`webui/index.html` plus `webui/js/tlv.js` and
+`webui/js/op-client.js`, location configurable via the `webui_path`
+configuration parameter) talks to the eIM exclusively over the operator
+ASN.1 channel (`POST /op/asn1`, DER only - see
+[operator_api.md](operator_api.md)), so everything shown in the UI can also
+be done with `build/eimopctl` or plain DER requests.
+
+The UI is live: it long-polls the operator event stream, so order states,
+device activity and the **Protocol** page (a timeline of every ESipa/ES9+
+message, expandable to the raw DER and its ASN.1 tree) update the moment
+the eSIM talks to the eIM - no manual refresh needed.
+
+`contrib/run_demo.sh` builds/starts the eIM and opens the UI as a desktop
+app window (Chromium `--app` mode when available, browser tab otherwise).
 
 ### Previewing the UI without the eIM (demo mode)
 

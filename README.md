@@ -1,12 +1,12 @@
 # Onomondo eIM
 onomondo-eim is a C++ based eIM (Remote provisioning and management of the eUICC in IoT Devices, see also SGP.31)
-implementation. Besides an ES9+ (SMDP+) and an ESipa (IPAd) interface it also features a REST API that allows an API
-user to perform management tasks on the eUICC (profile download, execution of PSMOs, eCOs and eUICC data requests).
+implementation. Besides an ES9+ (SMDP+) and an ESipa (IPA) interface it features an ASN.1 operator channel that
+allows an operator to perform management tasks on the eUICC (profile download, execution of PSMOs, eCOs, eUICC data
+requests and custom vendor orders) - see [doc/operator_api.md](doc/operator_api.md).
 
-This code currently implements SGP.32 v1.0, an early version
-of the GSMA specifications which did never get used in production.  The only SAS-SM accredited eUICCs
-implemented the later SGP.32 v1.2. For differences, see
-this [summary of SGP.32 changes](https://osmocom.org/projects/sim-card-related/wiki/GSMA_SGP32_ChangeLog).
+This code implements **SGP.32 v1.2** (ESipa ASN.1 binding over HTTP, eUICC packages, eDR, direct profile download,
+TLS with SNI per section 2.6.5). Except for the outbound ES9+ interface (whose SGP.22 binding is JSON by
+specification), no JSON is used on any wire: ESipa, the operator channel and the web UI all speak DER-encoded ASN.1.
 
 Interfaces
 ----------
@@ -23,16 +23,24 @@ ends with the ESipa.HandleNotifications request (see also GSMA SGP.32, section 3
 The ES9+ interface of onomondo-eim is implemented as a HTTP client interface (see also GSMA SGP.22, section 5.6). that
 uses the JSON function bindings (see also GSMA SGP.22, section 6.5).
 
-### REST API
+### Operator ASN.1 channel
 
-The REST API is a custom interface that is used by the eIM operator to manage a fleet of eUICCs. It is implemented
-as a HTTP server and uses JSON formatted requests and responses. (see also section `REST API`)
+The operator channel (`POST /op/asn1`) is a custom DER interface used by the eIM operator to manage a fleet of
+eUICCs: orders (as SGP.32 v1.2 payloads, verbatim), devices, live events and the protocol trace. A command line
+client is included (`build/eimopctl`). See [doc/operator_api.md](doc/operator_api.md).
+
+The former JSON REST API is deprecated and disabled by default (`rest_json_enable`); it will be removed in the
+next release.
 
 ### Web UI
 
-A browser based UI (served at `http://127.0.0.1:8080/ui` by default) to manage the device fleet and to create
-PSMO/eCO/applet orders and inspect their results, including a field-by-field interpretation of the raw ESipa result
-data according to the GSMA SGP.32 v1.2 ASN.1 definitions. (see also [Web UI](doc/webui.md))
+A browser based UI (served at `http://127.0.0.1:8080/ui` by default) to manage the device fleet, create
+PSMO/eCO/eDR/download and custom (applet configuration) orders, and follow live states and results: the UI
+long-polls the operator event stream, shows a live protocol timeline (every ESipa/ES9+ message with its DER and
+ASN.1 tree) and talks to the eIM exclusively over the operator ASN.1 channel. (see also [Web UI](doc/webui.md))
+
+`contrib/run_demo.sh` starts the eIM and opens the UI as a desktop app window (Chromium `--app` mode) or in the
+default browser.
 
 The UI can also be previewed standalone (demo mode, no C++ backend needed): `node webui/serve.js` locally, or import
 the repository into Bolt.new / StackBlitz which picks up the root `package.json` automatically.

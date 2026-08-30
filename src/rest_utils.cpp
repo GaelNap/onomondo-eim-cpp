@@ -1438,6 +1438,25 @@ std::optional<Tlv> ipaconfig_order_to_ipaConfigRequestSigned(const Json &order,
                                                              const Bytes &eid_value,
                                                              const Bytes &transaction_id)
 {
+    // Custom-order passthrough (operator ASN.1 channel): the order carries
+    // the IpaConfigOperation DER verbatim.
+    if (order.is_object() && order.contains("ipaconfigDer") && order["ipaconfigDer"].is_string()) {
+        try {
+            Bytes der = hex_to_binary(order["ipaconfigDer"].get<std::string>());
+            Tlv operation_list = Tlv::parse_all(der);
+            if (operation_list.tag != tag::CTX_C0 && operation_list.tag != tag::CTX_C1)
+                throw std::runtime_error("not an IpaConfigOperation");
+            return Tlv::make(tag::SEQUENCE, std::vector<Tlv>{
+                                                Tlv::make_string(tag::CTX_0, config().eim_id),
+                                                Tlv::make(tag::APP_ICCID, eid_value),
+                                                Tlv::make(tag::CTX_2, transaction_id),
+                                                operation_list,
+                                            });
+        } catch (const std::exception &e) {
+            LOG_ERROR("REST: bad ipaconfig DER passthrough order: ", e.what());
+            return std::nullopt;
+        }
+    }
     if (!order.is_object() || !order.contains("ipaconfig") || !order["ipaconfig"].is_array() ||
         order["ipaconfig"].empty()) {
         LOG_ERROR("REST: malformed ipaconfig order: ", order.dump());

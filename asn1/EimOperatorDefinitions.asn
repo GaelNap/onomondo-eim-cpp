@@ -22,6 +22,10 @@ EimOperatorRequest ::= CHOICE {
     --   edr:      IpaEuiccDataRequest (tag BF52, without eimTransactionId -
     --             the eIM generates and appends it at delivery)
     --   download: ProfileDownloadData wrapped as on the wire (explicit A0)
+    --   ipaconfig: IpaConfigOperation (readOperationList [0] / write-
+    --             OperationList [1], see the vendor IPAe configuration
+    --             module) - delivered verbatim inside the signed request
+    --   euicc:    SEQUENCE OF EuiccParamOp (local eIM parameter store)
     payload   ANY
   },
   deleteOrder    [3] SEQUENCE { resourceId UTF8String },
@@ -82,7 +86,57 @@ DeviceRecord ::= SEQUENCE {
   firstSeen [2] INTEGER,
   lastSeen  [3] INTEGER,
   lastEvent [4] UTF8String OPTIONAL,
-  rplmn     [5] OCTET STRING OPTIONAL
+  rplmn     [5] OCTET STRING OPTIONAL,
+  -- The card detail below is only filled in for getDevice (not listDevices).
+  info      [6] DeviceCardInfo OPTIONAL,
+  profiles  [7] SEQUENCE OF ProfileRecord OPTIONAL,
+  euicc     [8] EuiccAssociation OPTIONAL
+}
+
+-- Card data collected by the card initialization orders (eUICC data
+-- request + listProfileInfo), see esipa_handler.cpp.
+DeviceCardInfo ::= SEQUENCE {
+  cardVersion            [0] UTF8String OPTIONAL,
+  imei                   [1] UTF8String OPTIONAL,
+  supportedProtocols     [2] SEQUENCE OF UTF8String OPTIONAL,
+  ipaFeatures            [3] SEQUENCE OF UTF8String OPTIONAL,
+  ipaVersion             [4] UTF8String OPTIONAL,
+  ipaMode                [5] UTF8String OPTIONAL,
+  freeNonVolatileMemory  [6] INTEGER OPTIONAL,
+  freeVolatileMemory     [7] INTEGER OPTIONAL,
+  sasAccreditationNumber [8] UTF8String OPTIONAL,
+  installedApplications  [9] INTEGER OPTIONAL
+}
+
+ProfileRecord ::= SEQUENCE {
+  iccid               [0] UTF8String OPTIONAL,
+  serviceProviderName [1] UTF8String OPTIONAL,
+  profileName         [2] UTF8String OPTIONAL,
+  profileClass        [3] UTF8String OPTIONAL,
+  profileState        [4] UTF8String OPTIONAL,
+  fallbackAttribute   [5] BOOLEAN OPTIONAL,
+  ecallIndication     [6] BOOLEAN OPTIONAL
+}
+
+-- One operation on the local eUICC parameter store ("euicc" facility):
+-- read reports all parameters as the order outcome, the other alternatives
+-- update one parameter each.
+EuiccParamOp ::= CHOICE {
+  readParams       [0] SEQUENCE { },
+  counterValue     [1] INTEGER,
+  associationToken [2] INTEGER,
+  consumerEuicc    [3] BOOLEAN,
+  signAlgo         [4] UTF8String,
+  signPubKey       [5] OCTET STRING
+}
+
+-- eUICC master data kept by the eIM (replay protection & association).
+EuiccAssociation ::= SEQUENCE {
+  counterValue     [0] INTEGER OPTIONAL,
+  associationToken [1] INTEGER OPTIONAL,
+  consumerEuicc    [2] BOOLEAN OPTIONAL,
+  signPubKeySet    [3] BOOLEAN OPTIONAL,
+  signAlgo         [4] UTF8String OPTIONAL
 }
 
 EimInfo ::= SEQUENCE {

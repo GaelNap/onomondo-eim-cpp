@@ -917,6 +917,25 @@ static void test_op_channel(int rest_port)
     CHECK(!bad.find(tag::CTX_0).has_value());
     CHECK(bad.find(tag::CTX_1).has_value()); // contactSmds rejected
 
+    // Custom orders: ipaconfig DER passthrough and euicc parameter ops.
+    Tlv ipacfg = op_post(Tlv::make(
+        tag::CTX_C2,
+        std::vector<Tlv>{
+            Tlv::make_string(tag::CTX_0, "ipaconfig"),
+            Tlv::make(tag::CTX_1, hex_to_binary(eid_hex)),
+            Tlv::make(tag::CTX_C0,
+                      std::vector<Tlv>{Tlv::make(tag::CTX_C1, std::vector<Tlv>{})})}));
+    CHECK(ipacfg.find(tag::CTX_0).has_value());
+    Tlv euicc_order = op_post(Tlv::make(
+        tag::CTX_C2,
+        std::vector<Tlv>{
+            Tlv::make_string(tag::CTX_0, "euicc"),
+            Tlv::make(tag::CTX_1, hex_to_binary(eid_hex)),
+            Tlv::make(tag::SEQUENCE,
+                      std::vector<Tlv>{Tlv::make(tag::CTX_C0, std::vector<Tlv>{}),
+                                       Tlv::make_integer(tag::CTX_1, 7)})}));
+    CHECK(euicc_order.find(tag::CTX_0).has_value());
+
     // deleteOrder.
     Tlv deleted = op_post(Tlv::make(
         tag::CTX_C3, std::vector<Tlv>{Tlv::make_string(tag::CTX_0, resource_id)}));

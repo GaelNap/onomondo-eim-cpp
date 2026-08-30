@@ -216,6 +216,59 @@ std::optional<Json> order_from_payload(const std::string &facility, const Tlv &p
         error = "unsupported ProfileDownloadData alternative";
         return std::nullopt;
     }
+    if (facility == "ipaconfig") {
+        // IpaConfigOperation CHOICE: readOperationList [0] / writeOperationList
+        // [1]. Stored verbatim - the delivery pipeline wraps it into the
+        // signed IpaConfigRequest (custom order passthrough).
+        if (payload.tag != tag::CTX_C0 && payload.tag != tag::CTX_C1) {
+            error = "payload must be an IpaConfigOperation (read or write list)";
+            return std::nullopt;
+        }
+        if (payload.children().empty()) {
+            error = "empty operation list";
+            return std::nullopt;
+        }
+        return Json{{"ipaconfigDer", binary_to_hex(payload.encode())}};
+    }
+    if (facility == "euicc") {
+        // SEQUENCE OF EuiccParamOp (local eIM parameter store).
+        if (payload.tag != tag::SEQUENCE) {
+            error = "payload must be a SEQUENCE OF EuiccParamOp";
+            return std::nullopt;
+        }
+        Json params = Json::array();
+        for (const Tlv &op : payload.children()) {
+            switch (op.tag) {
+            case tag::CTX_C0:
+                params.push_back(Json{{"read", true}});
+                break;
+            case tag::CTX_1:
+                params.push_back(Json{{"counterValue", op.as_integer()}});
+                break;
+            case tag::CTX_2:
+                params.push_back(Json{{"associationToken", op.as_integer()}});
+                break;
+            case tag::CTX_3:
+                params.push_back(
+                    Json{{"consumerEuicc", !op.value.empty() && op.value[0] != 0}});
+                break;
+            case tag::CTX_4:
+                params.push_back(Json{{"signAlgo", op.as_string()}});
+                break;
+            case tag::CTX_5:
+                params.push_back(Json{{"signPubKey", binary_to_hex(op.value)}});
+                break;
+            default:
+                error = "unsupported EuiccParamOp alternative";
+                return std::nullopt;
+            }
+        }
+        if (params.empty()) {
+            error = "empty parameter list";
+            return std::nullopt;
+        }
+        return Json{{"euicc", params}};
+    }
     error = "facility not available on the operator channel";
     return std::nullopt;
 }
@@ -309,6 +362,97 @@ Tlv device_record(const db::DeviceRow &device)
         fields.push_back(utf8(tag::CTX_4, device.last_event));
     if (!device.rplmn.empty())
         fields.push_back(Tlv::make(tag::CTX_5, hex_to_binary(device.rplmn)));
+    return Tlv::make(tag::SEQUENCE, fields);
+}
+
+// Full DeviceRecord for getDevice: the base record plus the card detail
+// (DeviceCardInfo/ProfileRecord/EuiccAssociation, see the operator module).
+Tlv device_record_full(const db::DeviceRow &device)
+{
+    Tlv record = device_record(device);
+    std::vector<Tlv> fields = record.children();
+
+    const Json &info = device.info;
+    if (info.is_object() && !info.empty()) {
+        std::vector<Tlv> detail;
+        auto add_str = [&](uint32_t t, const char *key) {
+            if (info.contains(key) && info[key].is_string())
+                detail.push_back(utf8(t, info[key].get<std::string>()));
+        };
+        auto add_list = [&](uint32_t t, const char *key) {
+            if (!info.contains(key) || !info[key].is_array())
+                return;
+            std::vector<Tlv> entries;
+            for (const Json &entry : info[key])
+                if (entry.is_string())
+                    entries.push_back(utf8(tag::UTF8STRING, entry.get<std::string>()));
+            detail.push_back(Tlv::make(t, entries));
+        };
+        auto add_int = [&](uint32_t t, const char *key) {
+            if (info.contains(key) && info[key].is_number_integer())
+                detail.push_back(Tlv::make_integer(t, info[key].get<int64_t>()));
+        };
+        add_str(tag::CTX_0, "cardVersion");
+        add_str(tag::CTX_1, "imei");
+        add_list(tag::CTX_C2, "supportedProtocols");
+        add_list(tag::CTX_C3, "ipaFeatures");
+        add_str(tag::CTX_4, "ipaVersion");
+        add_str(tag::CTX_5, "ipaMode");
+        add_int(tag::CTX_6, "freeNonVolatileMemory");
+        add_int(tag::CTX_7, "freeVolatileMemory");
+        add_str(tag::CTX_8, "sasAccreditationNumber");
+        add_int(tag::CTX_9, "installedApplications");
+        fields.push_back(Tlv::make(tag::CTX_C6, detail));
+    }
+
+    if (device.profiles.is_array() && !device.profiles.empty()) {
+        std::vector<Tlv> profiles;
+        for (const Json &profile : device.profiles) {
+            if (!profile.is_object())
+                continue;
+            std::vector<Tlv> entry;
+            auto add_str = [&](uint32_t t, const char *key) {
+                if (profile.contains(key) && profile[key].is_string())
+                    entry.push_back(utf8(t, profile[key].get<std::string>()));
+            };
+            auto add_bool = [&](uint32_t t, const char *key) {
+                if (profile.contains(key) && profile[key].is_boolean() &&
+                    profile[key].get<bool>())
+                    entry.push_back(Tlv::make(t, Bytes{0xFF}));
+            };
+            add_str(tag::CTX_0, "iccid");
+            add_str(tag::CTX_1, "serviceProviderName");
+            add_str(tag::CTX_2, "profileName");
+            add_str(tag::CTX_3, "profileClass");
+            add_str(tag::CTX_4, "profileState");
+            add_bool(tag::CTX_5, "fallbackAttribute");
+            add_bool(tag::CTX_6, "ecallIndication");
+            profiles.push_back(Tlv::make(tag::SEQUENCE, entry));
+        }
+        fields.push_back(Tlv::make(tag::CTX_C7, profiles));
+    }
+
+    std::vector<Tlv> euicc;
+    if (std::optional<Json> counter = db::euicc_param_get(device.eid_value, "counterValue"))
+        if (counter->is_number_integer())
+            euicc.push_back(Tlv::make_integer(tag::CTX_0, counter->get<int64_t>()));
+    if (std::optional<Json> token = db::euicc_param_get(device.eid_value, "associationToken"))
+        if (token->is_number_integer())
+            euicc.push_back(Tlv::make_integer(tag::CTX_1, token->get<int64_t>()));
+    if (std::optional<Json> consumer = db::euicc_param_get(device.eid_value, "consumerEuicc"))
+        euicc.push_back(Tlv::make(
+            tag::CTX_2, Bytes{consumer->is_boolean() && consumer->get<bool>()
+                                  ? uint8_t(0xFF) : uint8_t(0x00)}));
+    if (std::optional<Json> pubkey = db::euicc_param_get(device.eid_value, "signPubKey"))
+        euicc.push_back(Tlv::make(
+            tag::CTX_3, Bytes{pubkey->is_string() && !pubkey->get<std::string>().empty()
+                                  ? uint8_t(0xFF) : uint8_t(0x00)}));
+    if (std::optional<Json> algo = db::euicc_param_get(device.eid_value, "signAlgo"))
+        if (algo->is_string())
+            euicc.push_back(utf8(tag::CTX_4, algo->get<std::string>()));
+    if (!euicc.empty())
+        fields.push_back(Tlv::make(tag::CTX_C8, euicc));
+
     return Tlv::make(tag::SEQUENCE, fields);
 }
 
@@ -453,7 +597,7 @@ Tlv handle_get_device(const Tlv &request)
     if (std::optional<Tlv> eid_value = request.find(tag::CTX_0)) {
         if (std::optional<db::DeviceRow> device =
                 db::device_get(binary_to_hex(eid_value->value)))
-            fields.push_back(device_record(*device));
+            fields.push_back(device_record_full(*device));
     }
     return Tlv::make(tag::CTX_C5, fields);
 }

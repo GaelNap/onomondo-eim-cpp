@@ -9,11 +9,18 @@ Baseline: 6 ctest binaries exist; no CI config in the repo; zero coverage for we
 mode, eco/edr/euicc/ipaconfig over HTTP, timeouts, acknowledgements, v1.2 framing or fault
 paths. SGP.33-3 v1.2 targets the eIM as IUT but is mostly FFS.
 
-**R2 re-scope:** the three GSMA documents are now in the repo — SGP.22 v2.7, SGP.23 v1.16 and
-SGP.26 v3.0.2 — which closes several open questions and supplies a defined eIM certificate
-pair. The mock SM-DP+ shrinks to the notification leg. TLS/SNI verification moves to the front
-of the rig checklist. With **one card**, the recovery runbook becomes the sole hardware
-protection — and is cheap, because re-provisioning is easy.
+**R2 re-scope:** the mock SM-DP+ shrinks to the notification leg; TLS/SNI verification moves
+to the front of the rig checklist; with **one card**, the recovery runbook becomes the sole
+hardware protection — cheap, because re-provisioning is easy.
+
+**R3:** the **SGP.26 v1.5 companion ZIP** is now committed (`doc/SGP.26_v1.5-2026_files.zip`,
+plus the v1.5 PDF): full CI→EUM→eUICC and SM-DP+ test chains **with private keys** on both
+curves, and *Invalid Test Cases* trees (invalid curve / signature / expired / EKU / keyUsage /
+missing critical extension). The test CI certificates match the
+`config/sgp26_test_root_ci_cert_*.crt` files already listed in `root_ci_certs`, so
+ZIP-derived chains verify against the shipped trust store with no injection. No eIM
+certificates (v3.x-only) — moot, the operator issues the eIM chain. In-card TLS is confirmed,
+so the rig checklist's probe steps become confirmations.
 
 ---
 
@@ -23,13 +30,14 @@ protection — and is cheap, because re-provisioning is easy.
 - `tests/fixtures/` with three families and a conventions README:
   1. **Live captures** (from A0.1, taken at the ESipa choke point): per message a `.der` plus
      a metadata sidecar.
-  2. **Spec-derived vectors**: SGP.33-3 Annex D constants transposed to DER. **With SGP.26
-     v3.0.2 in the repo the certificate profiles are now known exactly** (§3.6 gives
-     CERT.EIM.ECDSA and CERT.EIM.TLS with serials, validity, subjects and extensions) — but
-     the PDF contains **no key material**: Annex A states that all certificates, CRLs and keys
-     ship in a companion `SGP.26_v3.x-YYYYMMDD_Files.ZIP` which is **not in the repo**. So
-     fixtures are still signed with generated test chains until that ZIP is obtained; the
-     profiles are now reproduced exactly, which is the part that was guesswork before.
+  2. **Spec-derived vectors**: SGP.33-3 Annex D constants transposed to DER, **signed with
+     the real SGP.26 v1.5 test keys from the committed ZIP** (SK_CI/SK_EUM/SK_EUICC, both
+     curves) — chains verify against the `sgp26_test_root_ci_cert_*.crt` already in
+     `root_ci_certs`, hermetically and with zero config injection. A small extraction step
+     (cmake or a fixture-loader) pulls the needed files from
+     `doc/SGP.26_v1.5-2026_files.zip` at test time; the 455 files are not committed
+     individually. The v3.x eIM-certificate profiles (SGP.26 v3.0.2 §3.6) remain
+     reference-only — no v3.x keys, and none needed.
   3. **Synthetic edge vectors**: v1.0-framed twins of every re-framed message, BER
      non-minimal lengths, unknown trailing tags, hostile lengths, the ambiguous
      `81 01 xx` vs `81 03 xxxxxx` GetEimPackageRequest case, and a **`BF3D { BF50 { BF54 … } }`
@@ -39,8 +47,9 @@ protection — and is cheap, because re-provisioning is easy.
   raw-byte equality only for deterministic messages (`BF4F 02 01 01`, `BF50 30 00`).
 
 ### V1.2 IPAe simulator — L *(reduced in R2)*
-- `tests/ipae_sim.*`: a **VirtualEuicc** (generated CI→EUM→eUICC chains on both curves, root
-  injected via `root_ci_certs` so tests stay hermetic; counterValue store; shared
+- `tests/ipae_sim.*`: a **VirtualEuicc** (CI→EUM→eUICC chains from the **SGP.26 v1.5 ZIP**,
+  both curves — real GSMA test material, verifying against the shipped trust store; generated
+  chains remain a fallback for cases the ZIP lacks; counterValue store; shared
   notification/EPR seqNumber counter; profile table; eIM configuration data) that verifies the
   eIM's signature over `DER(euiccPackageSigned)||'84'-token`, executes psmoList/ecoList per
   SGP.32 semantics, emits signed EuiccPackageResults and honours acks; and an **IpaeClient**
@@ -106,7 +115,9 @@ Each item lands **in the same commit** as the production change it verifies.
 - **V2.4 `test_crypto.cpp`** (with A6.5/A6.6) — M: the Annex D `ENABLE_PROFILE1` KAT; the
   **zero-token case asserting the literal suffix `84 01 00`**; EPR verification over received
   bytes (a BER-non-minimal fixture must verify after A1.4 and fail before it); chain
-  validation (expired, basicConstraints/keyUsage, both curves, mixed-curve pinning);
+  validation using the ZIP's **Invalid Test Cases** trees where they fit (invalid curve /
+  signature / expired / EKU / keyUsage / missing critical extension) plus generated cases for
+  the rest (basicConstraints, mixed-curve pinning);
   EimConfigurationData round-trip for A6.3's fields **including `trustedPublicKeyDataTls`
   encoded as `A6 { A0 <SPKI> }` / `A6 { A1 <Certificate> }`**.
 - **V2.5 scenario suite on the simulator** — L (M3–M6): v1.2 framing e2e; ack semantics (BF53
@@ -198,20 +209,18 @@ operator has confirmed an **SCP81-style host agent** plays the IoT device:
  IPAeService applet;      APDU  - SELECT ISD-R, E1 FCI   TCP  ESipa HTTPS :8000    test
  eIM cfg data)           <----> - IpaeActivation BF42   <-->  op API      :8080    profiles
                                 - ES10b: BF55/BF57/BF64                         <--JSON-->
-                                - bearer per probe O1                          (notifications
+                                - CAT/BIP bearer relay                           (notifications
                                 - local control endpoint                          only)
 ```
 
-- **Where TLS terminates is probe O1 (A0.1)** and it decides the agent's shape:
-  - **In-card TLS over BIP** (classic SCP81 — the card is the HTTP/TLS client, the agent
-    provides the bearer). The agent relays opaque bytes through a CAT/BIP loop; the **card**
-    sends SNI; `trustedPublicKeyDataTls` provisioning becomes mandatory. Consistent with the
-    operator's "TLS is set up on the eUICC/IPA side".
-  - **Host-terminated TLS.** The agent composes the HTTP message; its own TLS trust posture
-    toward the eIM and toward the SM-DP+ must then be settled (master plan §5.4 — the "ES9+
-    verification off" sign-off covers the *eIM's* client, not the agent's).
-  - Discriminator: a `91 XX` status word followed by a FETCH yielding OPEN CHANNEL means
-    in-card; a persistent `90 00` with no proactive session means host-terminated.
+- **TLS terminates in-card (confirmed in R3).** Classic SCP81: the card is the HTTP/TLS
+  client, the agent provides the bearer, relaying opaque bytes through the CAT/BIP loop. The
+  **card** sends SNI (`eim.local.des.com`) and validates the eIM certificate against the
+  anchor it already holds. For the direct download the card runs TLS to the SM-DP+ the same
+  way — the agent just resolves and connects whatever destination OPEN CHANNEL names
+  (`icedemo-testlab.stg.ondemandconnectivity.com` confirmed resolvable from the agent host).
+  Probe O1 stays in the checklist as a confirmation (expected: `91 XX` → FETCH → OPEN
+  CHANNEL); a deviation is a stop-and-reassess finding.
 - **What triggers a poll:** the IPAe's polling logic under the vendor `pollingConfig`
   (power-on count, regular period, MCC/MNC change, STK/APDU trigger). On the rig that means
   card reset, elapsed timers, faked PROVIDE LOCAL INFORMATION responses, and REFRESH — the
@@ -222,19 +231,22 @@ operator has confirmed an **SCP81-style host agent** plays the IoT device:
 
 ### V5.2 Rig bring-up checklist — M
 `doc/demo-rig.md` + `contrib/live_smoke.sh`:
-1. **TLS first, before any card contact** (M1a): the ESipa certificate is ECDSA on the right
-   curve with the §2.6.4.4 subject/SAN/keyUsage profile; then
+1. **TLS first, before any card contact** (M1a): the ESipa certificate is ECDSA on the
+   card-anchor's curve with the §2.6.4.4 profile (CN = the eimId OID, C, SAN
+   `DNS:eim.local.des.com` + `RID:1.3.6.1.4.1.3.66666.1.800.10`); then
    `openssl s_client -servername <fqdn> -ciphersuites … -cipher ECDHE-ECDSA-AES128-GCM-SHA256`
    completes a handshake and presents the expected chain; an unknown `-servername` produces a
    fatal `unrecognized_name`; an omitted one gets the default certificate; a mixed-case name
    still matches. **Gate G6.**
 2. Reader present (`pcsc_scan`), ATR recorded.
 3. SELECT ISD-R → `E1` FCI bits; confirm ES10b reachability from the host.
-4. **Probe O1** (status words / proactive session) → record the TLS termination point.
+4. **Probe O1 confirmation** (status words / proactive session) → expect in-card TLS; record.
 5. IPAe activation (BF42) if not active.
-6. **Association:** read the card's eIM configuration data (BF55, probe O2). Re-provision to
-   this eIM via signed `deleteEim` or `EuiccMemoryReset(resetEimConfigData)` + `AddInitialEim`
-   (A0.2). Seed counterValue/associationToken. Remember: a memory reset does **not** reset the
+6. **Association:** read the card's eIM configuration data (BF55, probe O2) and confirm the
+   provisioned TLS anchor matches the operator's chain. Re-provision to this eIM via signed
+   `deleteEim` or `EuiccMemoryReset(resetEimConfigData)`, then the **operator's own BF57
+   flow** with the `addInitialEimRequest` hex from `GET /` (A0.2). Seed
+   counterValue/associationToken. Remember: a memory reset does **not** reset the
    notification sequence counter (SGP.22 §3.5).
 7. Content binding: first request logged with `User-Agent: gsma-rsp-ipae` and
    `Content-Type: application/x-gsma-rsp-asn1`. Read `getIncomingDataContentType` to learn what
@@ -287,16 +299,16 @@ weeks**; single developer ~15–18 weeks.
 ## Risk register (R2)
 
 **Removed:** incumbent-eIM credentials (re-provisioning is easy); missing GSMA documents
-(three of four obtained — only the SGP.26 key ZIP remains, downgraded); CustomIpaService
-transport uncertainty (the agent path needs no vendor confirmation); minimizeEsipaBytes as an
-L-sized surprise (the session-leg compacts are out of scope).
+(all obtained, incl. the v1.5 key ZIP); CustomIpaService transport uncertainty; the
+host-agent HTTP-body gap and the agent's SM-DP+ TLS posture (both dissolved by confirmed
+in-card TLS — the card runs every TLS session and the agent only relays); minimizeEsipaBytes
+as an L-sized surprise.
 
 | # | Risk | L | I | Mitigation / trigger |
 |---|---|---|---|---|
-| R1 | **TLS/certificate misconfiguration blocks first contact** — the shipped cert is RSA where ECDHE-ECDSA is mandated; wrong curve; a chain the card does not trust; SNI mismatch | H | H | M1a happens before any card contact: conformant ECDSA chain (A6.2), SNI + suite pinning (A6.4), gate G6's `s_client` matrix. The anchor question is settled first (master §5.1). Trigger: handshake failure or silence at the first poll |
+| R1 | **TLS/certificate mismatch at first contact** — wrong curve, or the card matches CN instead of SAN against the OID-valued CN | M | H | Anchor settled (R3: on-card). M1a generates to profile; gate G6's `s_client` matrix; the first M1b action is a real-card handshake with cheap regeneration as the fallback (A6.2 CN caveat). Trigger: handshake failure or silence at the first poll |
 | R2 | Card speaks v1.0-hybrid, not strict v1.2 | M | H | A0.1 probe O4 before any framing change; per-arm `esipa_v10_compat`; per-message live gating at M3 |
 | R3 | **One card is the only card** — a provisioning accident or counter desync stops all hardware gating | M | H | V5.3 rehearsed **before** M1b; backups; the simulator keeps development moving. Note that a memory reset does not reset the notification counter |
-| R4 | **No vendor arm moves HTTP bodies in/out of the card** — the host-agent model has an unexplained gap | M | H | Probe O1 settles in-card vs host TLS at M1b; both readings keep the eIM's job identical. If in-card, the bearer is the vendor's own mechanism and the agent shrinks to relaying bytes (A6.1) |
 | R5 | **Direct download leaves the eIM nearly blind** — two messages, no protocol trace between them | M | M | U4.3's three-source download view (ESipa messages + clearly-labelled agent-sourced rows + notification arrivals); probe O3 tells the UI whether notifications will arrive at all |
 | R6 | Hand-rolled TLV pitfalls: verify over re-encoded bytes, same-tag misdispatch, length overflow | M | H | A1.4; hostile-input tests; ASan lane; `asn1tools` cross-check (G5). Trigger: `euiccSignatureInvalid` from a card whose chain verifies |
 | R7 | **Order-lifetime defects kill live work** — the 300 s stuck timeout and `work_fetch`'s blanket force-finish destroy in-flight downloads *and* PSMOs on keep-alive connections | H | M | A3.5 fixes both with regression tests for each facility; U4.3 shows the deadline. Trigger: orders finishing as `stuckOrder` while the card is still working |
@@ -307,18 +319,17 @@ L-sized surprise (the session-leg compacts are out of scope).
 | R12 | Spec contradictions: §2.11.1.1.2 vs §3.4.2 on updateEim; §4.1 vs §2.11.1.2 on minimizeEsipaBytes scope; `errorResponse` FFS | H | L–M | Each recorded in `doc/conformance.md` with the implemented reading stated (A3.6, A4.4); `errorResponse` kept opaque |
 | R13 | Dual-binding SHALL deviation (ASN.1-only ESipa) | certain | L | Documented; JSON binding recoverable behind the 501 stubs |
 | R14 | Test-oracle drift across the schema consumers | M | M | U3.1 single-source generation + G3; G5 cross-check; lock-step-commit rule |
-| R15 | **SGP.26 key ZIP still missing** | M | L | Profiles are now known exactly from §3.6; only the key material is absent, so fixtures use generated chains. Trigger: none — a known, bounded gap |
+| R15 | ~~SGP.26 key material missing~~ **resolved in R3** — the v1.5 ZIP supplies CI/EUM/eUICC/SM-DP+ keys on both curves; only the v3.x eIM-certificate keys remain absent, and none are needed | — | — | Fixtures and the simulator use the real v1.5 chains |
 | R16 | Long-poll/timer flakiness in CI | M | L | Deterministic event injection; shrunk config timers; generous CI multipliers |
 | R17 | Demo liveness depends on the polling cadence | M | M | V5.1's cadence step at M1b + U4.5's trigger buttons |
 | R18 | Dev/prod config drift as the new keys land (verification-off defaults leaking into the demo) | M | M | Consolidated config reference (U8); CI runs both profiles; startup warnings for `consumer_euicc=true` and sample certificates |
-| R19 | **The agent's own TLS posture toward the SM-DP+ is unspecified** (host-terminated case) | M | M | Master §5.4's operator action; a named default and a `doc/conformance.md` entry; confirm the staged SM-DP+ FQDNs resolve from the agent host |
 
 ## Open decisions
 
 | # | Decision | Recommendation |
 |---|---|---|
 | V-D1 | TLV fuzzing | libFuzzer target at M2, run ad hoc; the V2.1 hostile corpus is the accepted minimum |
-| V-D2 | SGP.26 companion ZIP | Obtain it if convenient — it would supply a conformant CERT.EIM.TLS/ECDSA pair and real test keys. Not blocking |
+| V-D2 | SGP.26 companion ZIP | **Resolved (R3):** the v1.5 ZIP is committed and carries the test keys; the v3.x ZIP (eIM certs) is not needed — the operator issues the eIM chain |
 | V-D3 | Python/asn1tools as a dev/CI dependency | Accept (dev-only; ctest SKIPs when absent) |
 | V-D4 | Replay assertion style | Masked interpretation-tree equality; raw bytes only for deterministic messages |
 | V-D5 | Hardware-lane cadence | Per-milestone-cut plus per-M3-commit; never a commit gate |

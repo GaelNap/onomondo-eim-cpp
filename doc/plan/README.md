@@ -1,7 +1,8 @@
 # SGP.32 v1.2 ASN.1 migration & live demo UI — master plan
 
-**Revision 2** — re-scoped after the operator answered the open prerequisites. See
-[§1 Answers](#1-operator-answers-r2) for what changed and why.
+**Revision 3** — every open question is now answered; nothing blocks M1a. R2 re-scoped
+after the operator answered the six prerequisites; R3 folds in the final four answers
+(in-card TLS, the concrete eIM identity, the SGP.26 v1.5 key material, the staged SM-DP+).
 
 Goals:
 
@@ -41,6 +42,15 @@ Sizing convention: **S** < 0.5 day, **M** = 1–3 days, **L** > 3 days.
 descoped · demo-grade security accepted **with the addition of mandatory TLS server
 authentication and SNI on ESipa** · JSON REST API retired after one default-off release.
 
+### R3 answers (the four questions from R2 §5)
+
+| # | Question | Answer | Effect |
+|---|---|---|---|
+| 1 | Where does TLS terminate? | **In-card**, and the card already holds the operator's chain anchor in `trustedPublicKeyDataTls` | Probe O1 becomes a confirmation, not a question. The agent is a pure **bearer relay** (CAT/BIP loop); the *card* sends SNI; the card also runs TLS to the SM-DP+ for the direct download, so the "agent's TLS posture" question dissolves — the agent only does DNS + TCP for whatever destination the card opens |
+| 2 | eIM identity | `eimIdType = oid`, eimId = **`1.3.6.1.4.1.3.66666.1.800.10`**, eimFqdn = **`eim.local.des.com`**. The operator generates the chain and runs their own `AddInitialEim` (BF57) flow | Certificate parameters are now concrete (A6.2); the EimConfigurationData branch flips — with `eimIdType != fqdn`, **`eimFqdn [1]` SHALL be provided** (the R2 omit-rule applied only to the fqdn type); the bridge's BF57 provisioning shrinks to a convenience since the operator has their own path |
+| 3 | SGP.26 companion | **`doc/SGP.26_v1.5-2026_files.zip` committed** (+ the v1.5 PDF) | Full CI→EUM→eUICC test chains **with private keys**, both curves, plus ready-made *Invalid Test Cases* (bad curve/signature/expired/EKU/keyUsage) — the simulator and the crypto tests use real GSMA material, verifying against the `sgp26_test_root_ci_cert_*.crt` files already shipped in `config/`. No eIM certificates (those are v3.x-only), which is moot: the operator issues their own chain |
+| 4 | SM-DP+ | Staged codes point at `icedemo-testlab.stg.ondemandconnectivity.com`; **it must be a parameter**; the FQDN resolves from the agent host | New config key `smdp_default_address` — used to prefill the download form's matching-ID composer and by test tooling; never hardcoded anywhere in code. Reachability confirmed |
+
 ### What the new documents settled
 
 * **HTTP 204 vs 200 — closed.** SGP.22 v2.7 §6.3: the Notification MEP **SHALL** be
@@ -56,8 +66,10 @@ authentication and SNI on ESipa** · JSON REST API retired after one default-off
   how the profile was downloaded. So `es9p_client` stays — reduced to `HandleNotification`.
 * **A defined eIM certificate pair exists.** SGP.26 v3.0.2 §3.6 specifies CERT.EIM.ECDSA
   and CERT.EIM.TLS (serials, validity, `CN=eim.example.com`, `C=DE`, EKU serverAuth+clientAuth,
-  SAN `RID:2.999.20` + `DNS:eim.example.com`). The key material lives in a companion ZIP
-  that is **not** in the repo — see §5.
+  SAN `RID:2.999.20` + `DNS:eim.example.com`). The v3.x key ZIP is not in the repo, but the
+  **v1.5 companion ZIP now is** — CI/EUM/eUICC/SM-DP+ chains with private keys on both curves,
+  plus negative-test certificate trees. It carries no eIM certificates (v3.x-only), which is
+  moot: the operator issues the eIM chain and the card already trusts its anchor.
 
 ## 2. Where the code stands
 
@@ -110,64 +122,27 @@ after the R2 id collision cleanup.
 | M-D8 | SM-DS / `contactSmds` | **Descoped.** Rejected at create, form gated off, defined ESipa error if a DS-bound session arrives |
 | M-D9 | Confirmation-code downloads | **Descoped.** CC-flagged activation codes rejected at create |
 | M-D10 | HandleNotification HTTP status | **204 No Content, empty body** — now a citable SHALL (SGP.22 §6.3). Config fallback to 200 retained, default off |
-| M-D11 | Transport model | **SCP81-style host agent** confirmed by the operator. Where TLS terminates (in-card vs in-agent) is an M1 probe — see §5.1 |
+| M-D11 | Transport model | **SCP81-style host agent, in-card TLS confirmed (R3).** The agent is a bearer relay: CAT/BIP loop, DNS + TCP connects for the destinations the card opens (eIM and SM-DP+ alike). The card sends SNI and validates the eIM certificate against its provisioned anchor |
 | M-D12 | Download mode | **Direct only.** Indirect relay descoped but kept compiling. `indirectProfileDownload [9]` **omitted** from EimConfigurationData (it is a presence flag with no false encoding) |
 | M-D13 | ESipa TLS | **Server authentication mandatory; SNI implemented** to SGP.32 §2.6.5's conditional SHALLs (the section makes support a SHOULD; opting in makes its rules binding). ECDSA certificate required |
 
-## 5. Remaining operator actions
+## 5. Remaining items (R3 — nothing blocking)
 
-Six of six prerequisites are answered. Four things remain, two of which are decisions only
-you can make.
+All prerequisites and questions are answered. What remains is execution plus two
+verify-early details:
 
-### 5.1 Confirm where TLS terminates — and which CA the card trusts
-
-You said TLS is "set up on the eUICC/IPA side" and that you will generate the eIM chain.
-Two questions follow, and they change what you generate:
-
-* **Where does the TLS client run?** In classic SCP81 (GlobalPlatform Amendment B) the
-  *card* is the HTTP/TLS client and the host agent only provides the bearer. The vendor
-  ASN.1 corroborates this: it has **no arm anywhere that moves an HTTP body into or out of
-  the card** — the only bulk arms are `customIpaProfileDownload` (inbound BPP) and the
-  opaque download-error blob. SGP.32 §2.11.1.1.1's NOTE ("`trustedCertificateTls` is needed
-  if the IoT Device uses the IPAe" while "the IPAd MAY ignore this field") only makes sense
-  if code inside the eUICC validates the server certificate. **If TLS is in-card, the card
-  needs your eIM chain's anchor provisioned in `trustedPublicKeyDataTls`,** and the card —
-  not the agent — sends SNI. A0.1's probe O1 settles it in minutes: a `91 XX` status word
-  followed by a FETCH yielding OPEN CHANNEL means in-card TLS; a persistent `90 00` with no
-  proactive session means the agent terminates TLS.
-* **Which CA must the eIM chain to?** SGP.32 §2.7.3 leaves eIM certificate issuance out of
-  scope — "this CA MAY be public or private" — so any chain works *provided the card trusts
-  it*. If the card already carries a trust anchor, the eIM certificate must chain to that
-  one. If it carries the SGP.26 Variant O test CI, the SGP.26 ZIP (below) gives you a
-  ready-made pair.
-
-### 5.2 Generate the eIM certificates to the SGP.32 §2.6.4.4 profile
-
-The shipped sample is RSA and cannot work. CERT.EIM.TLS requires:
-
-* `ecPublicKey`, **prime256v1 or brainpoolP256r1** — match the curve your card's CI chain uses;
-* `CN = <eimId>` **and** `C = <country>`, both mandatory;
-* `keyUsage` critical = `digitalSignature`;
-* `subjectAltName` non-critical with **at least one dNSName and exactly one registeredID**;
-* authority key identifier present, non-critical.
-
-Pick the eIM FQDN now — it becomes the SAN dNSName, the SNI value the IPA sends, and the
-`eim_id`. **If you set `eim_id_type = fqdn`, then `eimFqdn [1]` must be omitted from
-EimConfigurationData** (§2.11.1.1.1: "SHALL NOT be provided if eimIdType is eimIdTypeFqdn").
-The current `eim_id` is the placeholder `"eIM"`.
-
-### 5.3 Obtain the SGP.26 companion ZIP (optional but high value)
-
-`SGP.26_v3.x-YYYYMMDD_Files.ZIP` carries all certificates, CRLs and keys; the PDF has none.
-It would give you a conformant CERT.EIM.TLS/CERT.EIM.ECDSA pair off the shelf and let the
-test fixtures be signed with real GSMA test keys instead of generated ones.
-
-### 5.4 Confirm the SM-DP+ TLS posture for the agent
-
-Under direct download the **host agent**, not the eIM, connects to the SM-DP+ — so the
-"ES9+ TLS verification off" sign-off (which applies to the eIM's notification-forwarding
-client) does not carry over. Confirm which SM-DP+ your staged activation codes point at,
-that its FQDN resolves from the agent host, and what CA its TLS certificate chains to.
+1. **CN content for `eimIdType = oid`.** SGP.32 §4.3 makes `eimId` the CN of both eIM
+   certificates — read literally, `CN = 1.3.6.1.4.1.3.66666.1.800.10`. TLS hostname
+   verification normally matches **SAN dNSName** (`eim.local.des.com`), so an OID-valued CN
+   should be harmless — but if the card's TLS stack matches CN instead of SAN, the handshake
+   fails. Since certificates are cheap to regenerate and the anchor is already on the card:
+   generate with `CN = <the OID>`, `C = <country>`, SAN `DNS:eim.local.des.com` +
+   `RID:1.3.6.1.4.1.3.66666.1.800.10`, and run the very first TLS handshake test against the
+   **real card** early in M1b. If it rejects, regenerate with `CN = eim.local.des.com` and
+   record the deviation from §4.3 in `doc/conformance.md`.
+2. **Curve match.** The certificate keys must be on the curve family the card's TLS stack
+   expects (prime256v1 or brainpoolP256r1) — presumably known from how the anchor was
+   provisioned; confirmed by the same first-handshake test.
 
 ## 6. Milestone plan
 
@@ -177,8 +152,8 @@ first contact. M6 shrinks with indirect dropped. Re-provisioning is now easy, so
 
 | # | Name | Content | Demoable outcome |
 |---|---|---|---|
-| **M1a** | Certificates & TLS bring-up | Choose the eIM FQDN/eimId; generate the §2.6.4.4 ECDSA chain (A6.2); switch the ESipa server to the `SSL_CTX` callback constructor with mandated-suite pinning, TLS 1.2 floor and **SNI** (A6.4); verify with `openssl s_client -servername` restricted to the mandated suites | The eIM presents a conformant, SNI-selected ECDSA certificate; the handshake a real IPA would attempt succeeds from a test client |
-| **M1b** | Ground truth on the card | Bridge bring-up (A6.1) incl. ES10b mode; probe O1 to settle where TLS terminates; re-provision the card to this eIM (A0.2); golden captures at the ESipa choke point; dialect + capability matrix; notification-mode probe (§3.7 2a vs 2b); live-smoke gate script | Card polls this eIM over TLS and completes card-init + one PSMO; the dialect, capabilities and transport model are recorded facts |
+| **M1a** | Certificates & TLS bring-up | Generate the §2.6.4.4 ECDSA chain for the fixed identity (eimId = OID `1.3.6.1.4.1.3.66666.1.800.10`, FQDN `eim.local.des.com`) under the anchor the card already trusts (A6.2); switch the ESipa server to the `SSL_CTX` callback constructor with mandated-suite pinning, TLS 1.2 floor and **SNI**, default domain `eim.local.des.com` (A6.4); verify with `openssl s_client -servername` restricted to the mandated suites | The eIM presents a conformant, SNI-selected ECDSA certificate; the handshake a real IPA would attempt succeeds from a test client |
+| **M1b** | Ground truth on the card | Bearer-relay agent bring-up (A6.1: CAT/BIP loop + ES10b read/reset); **confirm** in-card TLS (probe O1, expected `91 XX` → OPEN CHANNEL) and run the first real-card handshake (the CN/SAN check, §5); re-provision via the operator's own BF57 flow (A0.2); golden captures at the ESipa choke point; dialect + capability matrix; notification-mode probe (§3.7 2a vs 2b) | Card polls this eIM over TLS and completes card-init + one PSMO; dialect, capabilities and notification mode are recorded facts |
 | **M2** | Hardened baseline + simulator | Tag registry; TLV/HTTP hardening (body cap at the HTTP layer, not in `Tlv::parse` — the BPP is re-parsed); compact→graceful error; v1.2 EID errors; DB migration machinery, `work_fetch` ordering + the non-destructive `work_bind` fix; IPAe simulator; `asn1tools` cross-check | Same card behaviour, provably; hostile-input tests green; first simulator scenarios in CI |
 | **M3** | v1.2 framing cutover | Message-by-message re-framing of BF4F/BF50/BF3D/BF52 (**note: `BF3D → BF50` is two levels, not three** — A2.5); 204 empty responses; interpreter tables regenerated from the single schema source; vendor `EA` fence first | Card runs card-init, enable/disable and ipaconfig in v1.2 framing. The risky milestone — per-message live gating |
 | **M4** | Result bookkeeping | seqNumber store incl. the rollback second-EPR case; restart-surviving pending-package registry; acknowledgements; `eimTransactionId` plumbing (now load-bearing — it is the *only* download correlation key the eIM controls); dispatch determinism | Card stops re-delivering after acks; replay/gap EPRs discarded-but-acked; SGP.33-3 behaviour suite green |
@@ -190,18 +165,17 @@ first contact. M6 shrinks with indirect dropped. Re-provisioning is now easy, so
 
 **Effort:** ~70–92 focused engineer-days ≈ 14–18 engineer-weeks (down from 86–114 — indirect
 download, compact restore and the second-card work are gone). Two developers ≈ **8–11
-calendar weeks**; single developer ~15–18 weeks. Remaining swing factor: the bridge (±1 week
-at M1b), and a larger one if probe O1 returns in-card TLS with no existing vendor bearer
-tooling.
+calendar weeks**; single developer ~15–18 weeks. Remaining swing factor: the bearer-relay
+agent (±1–2 weeks at M1b) — in-card TLS is confirmed, so the agent must implement the full
+CAT/BIP loop unless vendor tooling for it already exists.
 
 ## 7. Top risks
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| **TLS/cert misconfiguration blocks first contact** — RSA sample cert vs mandated ECDHE-ECDSA; wrong curve; chain the card does not trust | high | M1a happens *before* any card contact: conformant ECDSA chain + `openssl s_client` verification with `-servername` and restricted ciphersuites. §5.1's anchor question answered first |
+| **TLS/cert mismatch at first contact** — wrong curve, or a card that matches CN instead of SAN against an OID-valued CN | high | The anchor question is answered (R3: on-card). M1a generates to profile; M1b's first action is a real-card handshake test; regeneration is cheap (§5) |
 | **Card speaks v1.0-hybrid, not strict v1.2** | high | M1b probe first; per-arm `esipa_v10_compat` leniency; per-message live gating at M3 |
 | **One card is now the only card** — a provisioning accident or counter desync stops all hardware gating | high | Recovery runbook rehearsed before M1b (and it is cheap now: deleteEim / memory reset). Note SGP.22 §3.5 — a memory reset does **not** reset notification sequence numbers. The simulator keeps development unblocked while the rig is down |
-| **No vendor arm moves HTTP bodies in/out of the card** — the host-agent model has an unexplained gap | high | Probe O1 at M1b settles in-card vs host TLS; if in-card, the bearer is the vendor's own SCP81/BIP mechanism and the agent's job shrinks to relaying bytes (§5.1) |
 | **Direct download leaves the eIM nearly blind** — it sees only the trigger and the result, so a failed download has little detail | medium | The demo compensates by surfacing the trigger→result timeline, notification arrivals and, where available, the vendor download arms via the bridge (track B, U4.3) |
 | Hand-rolled TLV pitfalls (verify over re-encoded bytes, same-tag misdispatch) | high | Verify over received bytes; hostile-input tests; ASan; independent `asn1tools` cross-check |
 | `work_bind` overwrites an existing binding | medium | Made non-destructive at M2 (A3.3) — under direct-only a PIR arriving on the same connection would otherwise silently steal the download order's correlation |

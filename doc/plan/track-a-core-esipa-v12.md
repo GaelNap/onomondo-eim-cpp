@@ -13,8 +13,15 @@ facility. The migration is framing and bookkeeping, not a transport rewrite.
 
 **R2 re-scope:** direct-only download removes the indirect relay from scope; TLS server
 authentication + SNI becomes a first-class early workstream; re-provisioning replaces the
-identity-takeover hunt; the transport is a host agent whose TLS termination point is an M1
-probe.
+identity-takeover hunt.
+
+**R3 answers folded in:** TLS terminates **in-card** and the card already holds the
+operator's chain anchor — the agent is a pure bearer relay, and probes O1/O2 become
+confirmations. The eIM identity is fixed: `eimIdType = oid`,
+eimId = `1.3.6.1.4.1.3.66666.1.800.10`, eimFqdn = `eim.local.des.com`. The operator runs
+their own `AddInitialEim` (BF57) flow. The staged SM-DP+
+(`icedemo-testlab.stg.ondemandconnectivity.com`) is parameterized as
+`smdp_default_address`, never hardcoded.
 
 ---
 
@@ -31,14 +38,16 @@ probe.
   Store under `tests/fixtures/live/`. Record the `ipaFeatures` bits, `ipaSupportedProtocols`,
   and the eUICC/EUM certificates (A5/A6) for an immediate offline chain check.
 - **Probes that settle plan-shaping questions:**
-  - **O1 — where does TLS terminate?** SGP.22 §5.7.2: a `91 XX` status word means a
-    proactive command is pending. Any `91 XX` followed by a FETCH yielding OPEN CHANNEL means
-    the card runs the TLS client over BIP (in-card); a persistent `90 00` with no proactive
-    session means the host agent terminates TLS. **This is the cheapest, least ambiguous
-    discriminator and it gates A6.1's bridge scope.**
-  - **O2** — read `GetEimConfigurationData` (BF55) via the agent's ES10b mode and look for
-    `trustedPublicKeyDataTls [6]` (tag `A6`): its presence means the card holds a TLS trust
-    anchor, i.e. it validates the server certificate itself.
+  - **O1 — confirm in-card TLS (answered in R3, verify anyway).** Expected: a `91 XX`
+    status word followed by a FETCH yielding OPEN CHANNEL (SGP.22 §5.7.2) — the card runs
+    the TLS client over BIP. A deviation from this expectation is a stop-and-reassess
+    finding, not a branch the plan carries anymore.
+  - **O2 — confirm the provisioned anchor.** Read `GetEimConfigurationData` (BF55) and
+    check `trustedPublicKeyDataTls [6]` (tag `A6`) matches the operator's chain anchor;
+    then run the **first real-card TLS handshake** against the M1a certificate — this is
+    the CN-vs-SAN check (A6.2): if the card's stack matches CN rather than SAN dNSName, the
+    OID-valued CN fails and the certificate is regenerated with `CN = eim.local.des.com`
+    (deviation from §4.3 recorded in `doc/conformance.md`).
   - **O3 — notification mode.** SGP.32 §3.7 alternatives 2a (IPA posts ES9+ directly) vs 2b
     (via the eIM). This is an IPA configuration choice **independent of download mode**, so it
     decides whether `es9p_client` is exercised at all in the demo. Observe whether
@@ -49,11 +58,13 @@ probe.
 - **Depends on:** A6.2/A6.4 (a conformant TLS certificate) and A6.1 (the agent).
 
 ### A0.2 Card association — re-provision to this eIM — S
-- **What:** the operator can re-provision easily, so the route is: a `deleteEim` signed by the
-  incumbent eIM, or `EuiccMemoryReset(resetEimConfigData)` via the agent's ES10b mode (BF64),
-  then `ES10b.AddInitialEim` (BF57) with this eIM's configuration data
+- **What:** the operator can re-provision easily **and has their own working BF57 flow**
+  (generate the AddInitialEim payload, send it into the eUICC). The route: a `deleteEim`
+  signed by the incumbent eIM, or `EuiccMemoryReset(resetEimConfigData)` (BF64), then the
+  operator's `AddInitialEim` with this eIM's configuration data from `GET /`
   (`lastEimDeleted` re-opens AddInitialEim per §2.10.2). Seed the `euicc` table's
-  counterValue/associationToken to match what the card reports.
+  counterValue/associationToken to match what the card reports. The bridge's own BF57
+  command (A6.1) becomes a convenience for scripted recovery, not a prerequisite.
 - **Note (SGP.22 §3.5):** an eUICC Memory Reset does **not** reset the notification sequence
   number counter — there is a single counter per eUICC, unaffected by reset. A3.1's seqNumber
   store must therefore not assume a fresh card starts at zero.
@@ -412,86 +423,83 @@ both arms must be accepted. `ESipa.InitiateAuthentication`/`AuthenticateClient`/
 
 ## A6 — TLS, certificates, host agent, provisioning
 
-### A6.1 PC/SC host agent — L *(scope depends on probe O1)*
-- The operator has confirmed an **SCP81-style host agent**. Requirements:
+### A6.1 PC/SC host agent — bearer relay (settled in R3) — M/L
+- **Shape settled:** TLS terminates in-card, so the agent is a **bearer relay** in the
+  classic SCP81 sense — it never sees plaintext HTTP and never composes an HTTP message.
+  Requirements:
+  - **CAT/BIP loop:** TERMINAL PROFILE negotiation, STATUS polling, FETCH / TERMINAL
+    RESPONSE / ENVELOPE, and the BIP command set — OPEN CHANNEL (the agent resolves the
+    requested destination via DNS and opens the TCP socket — toward the eIM's ESipa port
+    *and* toward the SM-DP+ for the direct download; `icedemo-testlab.stg.ondemandconnectivity.com`
+    is confirmed resolvable from the agent host), SEND DATA / RECEIVE DATA / CLOSE CHANNEL,
+    EVENT DOWNLOAD (data available / channel status). SGP.32 Annex A.2 Table 26 lists the
+    mandated command set.
   - `SELECT ISD-R` + `E1` FCI read (ipaeSupported/enabledProfile bits);
     `IpaeActivationRequest BF42`.
   - **ES10b command mode** via STORE DATA (SGP.22 §5.7.2): `BF55` GetEimConfigurationData
-    (probe O2), `BF57` AddInitialEim, `BF64` EuiccMemoryReset — the A0.2 re-provisioning
-    route and the V5.3 recovery ladder are not executable without them.
+    (probe O2), `BF64` EuiccMemoryReset, and `BF57` AddInitialEim as scripted-recovery
+    convenience (the operator has their own BF57 flow, A0.2).
   - A **local control endpoint** (HTTP on localhost: trigger-reset, refresh, set-MCC/PLMN,
-    send-BF7F-APDU, status) so the UI's rig controls and the M-D3 custom-order path have an
-    invocation path.
-  - Bearer/transport per probe O1 (below).
-- **Open gap, stated plainly:** there is **no arm anywhere in `CustomIpaService` that moves an
-  HTTP body into or out of the card**. The only bulk arms are `customIpaProfileDownload`
-  (agent → card, BPP only) and the opaque `store/getProfileDownloadErrorResult`. So the
-  ESipa HTTP body must travel by a mechanism outside this ASN.1 file. Two readings:
-  - **B2 — in-card TLS over BIP** (classic SCP81: the card is the HTTP/TLS client, the agent
-    provides the bearer). Evidence: the missing body arms; §2.11.1.1.1's NOTE that
-    `trustedCertificateTls` "is needed if the IoT Device uses the IPAe" while "the IPAd MAY
-    ignore this field" — an asymmetry that only holds if code inside the eUICC validates the
-    server certificate; §3.1.1's SNI paragraph carrying "This section is also applicable to
-    the IPAe"; Annex A.2 Table 26 mandating OPEN/CLOSE CHANNEL, SEND/RECEIVE DATA and EVENT
-    DOWNLOAD. **This also matches the operator's statement that TLS "is set up on the
-    eUICC/IPA side".** Consequences: the agent relays opaque bytes (smaller job, but a CAT/BIP
-    loop), the card sends SNI, and `trustedPublicKeyDataTls` provisioning (A6.3) becomes
-    mandatory rather than optional.
-  - **B1 — host-terminated TLS.** Evidence: the header-advisory arms
-    (`getXAdminProtocolVersion`, `getIncomingDataContentType`, `setOutgoingDataContentType`)
-    have no consumer unless something else composes the HTTP message; `getSmdpTransactionId`
-    exposes the SM-DP+ TransactionId outward for correlation.
-- **Probe O1 decides it at M1b** (A0.1). Both readings keep the demo intact: the eIM's job is
-  identical either way. If B2, the agent's ES9+/BPP-fetch responsibilities disappear
-  entirely; if B1, they are the agent's and its own TLS trust posture must be settled
-  (master plan §5.4).
-- **Content-type arms — correct names.** There is no `getOutgoingDataContentType`. The module
-  defines `getIncomingDataContentType [7] NULL` (result: `HttpHeaderContentType`) and
-  `setOutgoingDataContentType [8] HttpHeaderContentType` (result: a result code). They address
-  **opposite directions**, so a write to the outgoing type can never be read back through the
-  incoming one. The two meaningful bring-up probes are: read
-  `getIncomingDataContentType` to learn what the applet believes the eIM is sending, and call
-  `setOutgoingDataContentType(contentTypeASN1)` then confirm the next applet-produced body is
-  DER.
+    send-BF7F-APDU, status incl. open-channel/TLS-session observations) for the UI's rig
+    controls and the M-D3 custom-order path.
+- **What the agent is *not*:** it has no TLS stack of its own toward the eIM or the SM-DP+,
+  no ES9+ client, and no BPP handling — the card does all of that inside the TLS tunnel.
+  The former host-terminated-TLS branch is retired; its one useful leftover is diagnostic:
+  the CustomIpaService header-advisory arms remain useful as bring-up probes — read
+  `getIncomingDataContentType [7]` to learn what the applet believes the eIM sends, and call
+  `setOutgoingDataContentType(contentTypeASN1) [8]` once so the applet emits DER (the two
+  arms address opposite directions; a write cannot be read back).
+- **Acceptance:** the agent activates the IPAe, sustains a full poll cycle (OPEN CHANNEL to
+  the eIM, TLS ClientHello visible at the eIM with `server_name = eim.local.des.com`,
+  request/response relayed, CLOSE CHANNEL), executes a BF55 read, and answers its control
+  endpoint's status call.
 
-### A6.2 eIM certificates to the SGP.32 §2.6.4.4 profile — M *(M1a, before any card contact)*
+### A6.2 eIM certificates to the §2.6.4.4 profile — M *(M1a; identity fixed in R3)*
 - The shipped `config/sample_ssl_cert.crt` is **RSA 2048** and cannot satisfy a conformant
-  IPA: §2.6.3.2 mandates `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256` and
-  `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384` (TLS 1.2) or `TLS_AES_128/256_GCM_*` (TLS 1.3),
-  and §2.6.4.4 permits only `ecPublicKey` on prime256v1 or brainpoolP256r1.
-- **CERT.EIM.TLS profile:** X.509 v3; `CN = <eimId>` **and** `C = <country>` both mandatory
-  (O/OU/L optional); AKI non-critical; `keyUsage` critical = `digitalSignature`;
-  `subjectAltName` non-critical with **at least one dNSName and exactly one registeredID**.
-  CERT.EIM.ECDSA follows §2.6.4.3 with the same CN rule.
-- **Identity coupling.** §4.3: `eimId` is the CN of both certificates. Choosing
-  `eimIdType = fqdn` makes `eimId == eim_fqdn == CN == SAN dNSName == the SNI value` in one
-  stroke — and then **`eimFqdn [1]` must be omitted** from EimConfigurationData (§2.11.1.1.1).
-  Current `eim_id` is the placeholder `"eIM"`; RFC 5280 caps CN at 64 characters.
-- **Issuance.** §2.7.3 leaves eIM certificate issuance out of scope — "this CA MAY be public
-  or private" — so an operator-generated chain is conformant *provided the card trusts it*.
-  Note that `root_ci_certs` is the eIM's trust store for verifying **eUICC/EUM** chains and has
-  nothing to do with who trusts the eIM's TLS certificate; the entity that must trust
-  CERT.EIM.TLS is the card. SGP.26 v3.0.2 §3.6 defines a ready-made pair (Variant O tables)
-  whose key material is in a companion ZIP not in the repo.
-- Extend `contrib/make_eim_certificate.sh` to generate both certificates to profile; wire into
-  `config/eim.json`; add a startup warning when a non-EC or sample certificate is configured.
+  IPA: §2.6.3.2 mandates `TLS_ECDHE_ECDSA_*` (TLS 1.2) / `TLS_AES_*_GCM_*` (TLS 1.3) and
+  §2.6.4.4 permits only `ecPublicKey` on prime256v1 or brainpoolP256r1.
+- **Concrete identity (operator-supplied):**
+  - `eimIdType = oid`; **eimId = `1.3.6.1.4.1.3.66666.1.800.10`**;
+    **eimFqdn = `eim.local.des.com`** (with `eimIdType != fqdn`, `eimFqdn [1]` SHALL be
+    provided — §2.11.1.1.1; the R2 omit-rule applied only to the fqdn type).
+  - **CERT.EIM.TLS:** ECDSA on the curve family of the anchor the card holds; per §4.3
+    `CN = <eimId>` = the OID string, plus mandatory `C = <country>`; `keyUsage` critical =
+    `digitalSignature`; SAN non-critical with `DNS:eim.local.des.com` **and**
+    `RID:1.3.6.1.4.1.3.66666.1.800.10`; AKI present. **CN caveat:** TLS hostname
+    verification normally matches SAN dNSName, so the OID-valued CN should be harmless —
+    but the very first real-card handshake (A0.1 probe O2, early M1b) verifies it; if the
+    card's stack matches CN, regenerate with `CN = eim.local.des.com` and record the §4.3
+    deviation in `doc/conformance.md`. Certificates are cheap; the anchor stays fixed.
+  - **CERT.EIM.ECDSA** (package signing) per §2.6.4.3, same CN rule, issued under the same
+    operator chain.
+  - The SNI name the card sends and the default TLS domain are both `eim.local.des.com`
+    (A6.4).
+- **Issuance:** the operator issues the chain under the anchor already provisioned on the
+  card (`trustedPublicKeyDataTls`) — conformant per §2.7.3 ("this CA MAY be public or
+  private"). The SGP.26 **v1.5** ZIP now in `doc/` carries no eIM certificates (v3.x-only)
+  and is not needed here; its value is test material (track C).
+- Extend `contrib/make_eim_certificate.sh` to generate both certificates to this profile
+  from config (`eim_id`, `eim_id_type`, `eim_fqdn`, country, curve); wire into
+  `config/eim.json`; startup warning when a non-EC or sample certificate is configured.
 
 ### A6.3 v1.2-complete EimConfigurationData — M
-- Extend `gen_eim_configuration_data` to emit `eimIdType [2]`, `eimFqdn [1]` **only when
-  eimIdType is not fqdn** (A4.6's branch), `eimSupportedProtocol [7]` = eimRetrieveHttps,
+- Extend `gen_eim_configuration_data` to emit, for the fixed identity:
+  `eimId [0]` = `1.3.6.1.4.1.3.66666.1.800.10` (UTF8String, dotted form),
+  `eimFqdn [1]` = `eim.local.des.com` (**required** — `eimIdType != fqdn`),
+  `eimIdType [2]` = oid, `eimSupportedProtocol [7]` = eimRetrieveHttps,
   `trustedPublicKeyDataTls [6]`, `euiccCiPKId [8]` (optional). **Omit
-  `indirectProfileDownload [9]`** — it is a presence flag with no false encoding, and
-  `eim_cfg.cpp:36-44` already omits it; add a comment and a unit test asserting tag `0x89`
-  never appears.
+  `indirectProfileDownload [9]`** — presence flag, no false encoding; `eim_cfg.cpp:36-44`
+  already omits it; add a comment and a unit test asserting tag `0x89` never appears.
 - `trustedPublicKeyDataTls [6]` is `CHOICE { trustedEimPkTls SubjectPublicKeyInfo,
-  trustedCertificateTls Certificate }` — a raw SPKI or a full X.509, never a bare EC point.
-  With AUTOMATIC TAGS the `[6]` on a CHOICE is explicit, so the wire is `A6 { A0 <SPKI> }` or
-  `A6 { A1 <Certificate> }` — the same idiom already used for `eimPublicKeyData [5]`
-  (`eim_cfg.cpp:22-25`); `CTX_C6` (0xA6) already exists in `esipa_tags.hpp:46`. The certificate
-  may be the eIM's own, a root CA or a trusted intermediate; it SHALL carry a
-  SubjectKeyIdentifier. It is rotatable via a signed `updateEim`.
-- **Required if probe O1 returns B2** (in-card TLS); recommended regardless when IpaMode is
-  ipae and eimSupportedProtocol includes eimRetrieveHttps (§2.11.1.1.2 NOTE).
+  trustedCertificateTls Certificate }` — wire `A6 { A0 <SPKI> }` or `A6 { A1 <Certificate> }`
+  (AUTOMATIC TAGS: explicit [6] over the CHOICE). **The card already holds the operator's
+  anchor**, so emitting [6] matters for *future* re-provisioning and for the `GET /` export
+  the operator's BF57 flow consumes — populate it with the operator's anchor certificate
+  (config `eim_tls_trust_cert`). It stays rotatable via a signed `updateEim`.
+- **New config key `smdp_default_address`** (dev default:
+  `icedemo-testlab.stg.ondemandconnectivity.com`): prefills the download form's matching-ID
+  composer (`1$<smdp>$<matchingId>`, track B U3.3) and feeds test tooling. Grep-gate in CI:
+  the FQDN literal appears in config files only, never in `src/` or `webui/`.
 
 ### A6.4 ESipa TLS server: SNI, suite pinning, version floor — M *(M1a)*
 - **Normative level, stated honestly:** §2.6.5 says "the eIM Server and the IPA **SHOULD**
@@ -499,7 +507,9 @@ both arms must be accepted. `ESipa.InitiateAuthentication`/`AuthenticateClient`/
   with this section." The operator has elected to support it, which makes the section's rules
   binding on us: support the `server_name` extension to select the certificate; abort an
   unrecognized FQDN with a **fatal `unrecognized_name(112)`** alert; serve a default-domain
-  certificate when `server_name` is absent; keep domain names within DNS length limits.
+  certificate when `server_name` is absent — the default domain is **`eim.local.des.com`**,
+  which is also the SNI value the card sends (= `eimFqdn`); keep domain names within DNS
+  length limits.
 - **Implementation.** Switch `esipa_server.cpp:140` from the `cert_path/key_path` constructor
   to `SSLServer(const std::function<bool(SSL_CTX&)>&)` (`third_party/httplib.h:1926/9248`),
   then in the callback: `SSL_CTX_use_certificate_chain_file` + `SSL_CTX_use_PrivateKey_file`,

@@ -145,9 +145,12 @@ importance because one card and agent-driven polling drive the entire demo.
     dropzones; enforce **`eimFqdn` present iff `eimIdType != fqdn`** — the SHALL NOT case is a
     real provisioning failure on a single card; omit `indirectProfileDownload [9]` entirely),
     deleteEim, listEim.
-  - **Download trigger — simplified.** One field: the staged **activation code**, with a
-    client-side format check (`1$<smdp>$<matchingId>`) and a CC-flag rejection (M-D9). The
-    builder emits `BF54 { A0 { 80 <AC> } 82 <eimTransactionId> }`. `contactDefaultSmdp`
+  - **Download trigger — simplified.** Two input modes as today: a raw **activation code**,
+    or a **matching ID** composed as `1$<smdp>$<matchingId>` with the SM-DP+ address
+    prefilled from config **`smdp_default_address`** (dev default:
+    `icedemo-testlab.stg.ondemandconnectivity.com`) and editable — the address is a
+    parameter, never a literal in code. Client-side format check and CC-flag rejection
+    (M-D9). The builder emits `BF54 { A0 { 80 <AC> } 82 <eimTransactionId> }`. `contactDefaultSmdp`
     remains available as a secondary mode, emitting `BF54 { A0 { 81 00 } 82 <tid> }` — note
     the explicit `A0` wrapper, since `ProfileDownloadData` is a CHOICE. **Removed:**
     `contactSmds` (M-D8), the empty trigger (indirect-only), and the "Download Mode Hint"
@@ -238,13 +241,12 @@ no bundler.
   between a demo that looks live and one that looks hung — and it is the first place to look
   when nothing arrives.
 
-### U4.6 eIM identity panel — S *(new in R2)*
-- Since TLS/SNI is now operator-visible configuration, show what the eIM presents and what the
-  card was provisioned with: the configured `eim_id`/`eimIdType`, the TLS certificate's
-  CN/SAN dNSName/registeredID and curve, and the `eimConfigurationData` blob the card holds —
-  interpreted, including `trustedPublicKeyDataTls` (the pinned anchor) and the **absence** of
-  `indirectProfileDownload`. In the recommended `eimIdType = fqdn` configuration, `eimFqdn` is
-  displayed as "not provisioned (redundant with eimId)" rather than as a missing field.
+### U4.6 eIM identity panel — S *(new in R2, concretized in R3)*
+- Show what the eIM presents and what the card was provisioned with: eimId (the OID
+  `1.3.6.1.4.1.3.66666.1.800.10`), `eimIdType = oid`, `eimFqdn = eim.local.des.com` (present
+  — required for a non-fqdn id type), the TLS certificate's CN / SAN dNSName / registeredID
+  and curve, and the interpreted `eimConfigurationData`, including `trustedPublicKeyDataTls`
+  (the anchor the card holds) and the **absence** of `indirectProfileDownload`.
 
 ---
 

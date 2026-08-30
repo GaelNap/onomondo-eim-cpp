@@ -1,160 +1,207 @@
 # SGP.32 v1.2 ASN.1 migration & live demo UI — master plan
 
-This directory is the structured plan for taking onomondo-eim from its current state to:
+**Revision 2** — re-scoped after the operator answered the open prerequisites. See
+[§1 Answers](#1-operator-answers-r2) for what changed and why.
+
+Goals:
 
 * **Goal 1 — eIM working in ASN.1 (SGP.32 v1.2):** the ESipa interface speaks the SGP.32
-  v1.2 ASN.1 binding against a **real IPAe inside an eUICC in a USB PC/SC reader**. JSON
-  exists on exactly one wire: ES9+ toward the SM-DP+ (SGP.22 JSON binding, as the spec
-  requires). The operator neither uses nor sees JSON anywhere else.
+  v1.2 ASN.1 binding against a **real IPAe inside an eUICC in a USB PC/SC reader**, over
+  **TLS with server authentication and SNI**. JSON exists on exactly one wire: ES9+ toward
+  the SM-DP+ (notification forwarding only). The operator neither uses nor sees JSON
+  anywhere else.
 * **Goal 2 — local demo UI (desktop app + web UI):** create orders for **every PSMO, every
   eCO and custom orders** (the vendor `ipaconfig` facility and the vendor
   `CustomIpaService` BF7F interface), and watch **live order states and live results** with
   field-by-field ASN.1 interpretation of every message in both directions.
 
-Reading order:
-
 | File | Content |
 |---|---|
-| `README.md` (this file) | Current state, invariants, headline decisions, combined milestones, operator actions, top risks |
-| [`track-a-core-esipa-v12.md`](track-a-core-esipa-v12.md) | Core eIM migration to the SGP.32 v1.2 ASN.1 wire (workstreams A0–A8) |
+| `README.md` (this file) | Answers, current state, invariants, decisions, milestones, remaining asks, top risks |
+| [`track-a-core-esipa-v12.md`](track-a-core-esipa-v12.md) | Core eIM migration to the SGP.32 v1.2 ASN.1 wire, TLS/SNI, direct download (A0–A8) |
 | [`track-b-demo-ui.md`](track-b-demo-ui.md) | Operator ASN.1 channel, live event stream, web UI, desktop app, demo mode (U1–U8) |
-| [`track-c-validation-rig.md`](track-c-validation-rig.md) | Fixtures, IPAe simulator, module cross-check, SGP.33-3 mapping, PC/SC rig runbook, risk register (V1–V5) |
+| [`track-c-validation-rig.md`](track-c-validation-rig.md) | Fixtures, IPAe simulator, SGP.33-3 mapping, PC/SC rig, milestones, risk register (V1–V5) |
 
-Sizing convention used everywhere: **S** < 0.5 day, **M** = 1–3 days, **L** > 3 days.
+Sizing convention: **S** < 0.5 day, **M** = 1–3 days, **L** > 3 days.
 
 ---
 
-## 1. Where the code actually stands (verified on this branch)
+## 1. Operator answers (R2)
 
-The good news: this is a **completion**, not a rewrite.
-
-* **ESipa is already ASN.1.** `src/esipa_server.cpp` serves a single
-  `POST /gsma/rsp2/asn1` (Content-Type `application/x-gsma-rsp-asn1`, mandatory
-  `X-Admin-Protocol: gsma/rsp/v2.1.0`), one DER TLV per request, TLS on by default. The
-  eight JSON-binding ESipa endpoints deliberately answer 501. Encoding/decoding is a
-  hand-rolled BER/DER codec (`src/tlv.cpp`) plus hand-checked message shapes in
-  `src/esipa_handler.cpp`, with all tags centralized in `src/esipa_tags.hpp`.
-* **ES9+ is SGP.22 JSON with byte-identical DER passthrough** (`src/es9p_client.*`) —
-  exactly the one place JSON is allowed to stay.
-* **But the dialect is a v1.0/v1.2 hybrid.** The bundled `asn1/SGP32Definitions.asn1` is
-  the v1.0 module; framing of `ProvideEimPackageResult`, `HandleNotificationEsipa` and
-  `GetEimPackageRequest` is v1.0-era; there are no acknowledgements, no seqNumber checks,
-  no `eimTransactionId` correlation, no `ProfileDownloadTriggerResult`, and compact
-  (`minimizeEsipaBytes`) forms kill the session with HTTP 500. Meanwhile v1.2 pieces
-  already exist: `setFallbackAttribute`/`unsetFallbackAttribute`, the v1.2-derived
-  result interpreter (`src/asn1_interp.cpp`), and the vendor `ipaconfig` (`EA`) facility.
-* **The operator surface is JSON end-to-end**: REST API (`src/rest_server.cpp`), the
-  order/outcome dialect (`src/rest_utils.cpp`, ~1.4k lines of JSON↔TLV), and the web UI
-  (`webui/index.html`, JSON polling every 3 s, no push channel). There is **no desktop
-  app** and **no live-event hook anywhere** (logger is stderr-only).
-* **The v1.2 truth is in-repo but unused**: `asn1/sgp.32-1.2-Final_IPAe_configuration.asn`
-  contains the official v1.2 `SGP32Definitions` module **plus** the vendor
-  `CustomIpaService` (BF7F, 22 operations) and `IpaConfigRequest` (`EA`) interfaces —
-  the catalogue that "custom orders" maps onto.
-
-The single most plan-shaping unknown is **not in the repo at all**: what the real card
-actually speaks (true v1.2 vs v1.0-hybrid framing), which capabilities it advertises
-(`minimizeEsipaBytes` decides an entire workstream), and how its HTTP reaches the eIM
-(in-card TLS over BIP vs an SCP81-style host agent). That is why the plan front-loads a
-ground-truth probe (A0/V5) before any framing change.
-
-## 2. Architecture invariants
-
-1. **One wire format per surface.** ESipa: DER only. ES9+: SGP.22 JSON envelope with DER
-   payloads passed through byte-identically — never transcoded, never re-encoded.
-   Operator channel: DER only (new, replaces the JSON REST API). Browser/desktop UI:
-   decodes DER client-side; the annotated tree is a presentation artifact, not a wire format.
-2. **Keep the hand-rolled TLV codec; no ASN.1 compiler codegen** (decision D1 in track A).
-   Byte-exact passthrough is what keeps eUICC/SM-DP+ signatures valid; the codec gets
-   hardening, fixtures, and an independent `asn1tools` cross-check instead of replacement.
-3. **The eIM must keep working against the real card at every milestone.** Every milestone
-   ends with the scripted live-smoke gate green on the PC/SC rig.
-4. **Single schema source.** The interpreter tables (C++ and JS) and the tag registry are
-   generated from one declarative schema; handler, interpreter and UI change in lock-step
-   commits.
-
-## 3. Headline decisions (recommendations; sign-off in §6)
-
-| # | Decision | Recommendation |
-|---|---|---|
-| D1 | TLV codec strategy | Keep hand-rolled `tlv.cpp`; harden + fixture tests + `asn1tools` cross-check. Revisit only if fixtures keep missing encoding bugs (track A, A1.1) |
-| D2 | `minimizeEsipaBytes` (compact forms) | Graceful degrade now (no more HTTP 500); full compact-restore **only if** the M1 probe shows the card advertises the bit (track A, A5.6) |
-| D3 | CustomIpaService (BF7F) transport | Signed vendor envelope as new ESipa arms, following the existing `EA` precedent — pending written applet-vendor confirmation; PC/SC-bridge APDU path as immediate demo fallback (track A, A7.2) |
-| D4 | "No JSON" scope | Tier 1: no JSON bytes on any wire except ES9+ (incl. text/plain 501 stubs). Tier 2: DER is the stored source of truth for orders/results. Tier 3 (JSON stays, invisible): `config/eim.json`, internal SQLite convenience columns, ES9+ envelope. Needs your sign-off (track A, A8.1) |
-| D5 | Operator channel | Small operator ASN.1 module (`EimOperatorRequest/Response` over `POST /op/asn1`) reusing SGP.32 v1.2 types verbatim as order payloads; replaces the JSON REST API (kept compiled but default-off for one release) (track B, D1/D6) |
-| D6 | Live updates | ASN.1 long-poll (`pollEvents` verb, server parks up to ~25 s on an in-process event bus). One wire format, works from browser `fetch()` and desktop identically; cpp-httplib has no WebSocket and SSE would force a second (text) format (track B, D2) |
-| D7 | Desktop app | C++ webview wrapper (`webview/webview`, single header) as a new CMake target that spawns the eIM + opens `/ui`. Zero new toolchains, no CORS, same bytes as the web UI. Tauri v2 recorded as the later alternative if installers/auto-update are needed (track B, D5) |
-| D8 | SM-DS / `contactSmds` | **Descope for the demo**: no ES11' client. UI form gated off, order rejected at create with a clear message, defined ESipa error if a DS-bound session ever arrives. Revisit only if you need SM-DS (track A, A5.1) |
-| D9 | Confirmation-code downloads | **Excluded** (documented): the eIM does not compute `hashCc`; CC-protected profiles are out of demo scope. Revisit on demand (track A, A5.3) |
-| D10 | HandleNotification HTTP status | 204 No Content (v1.2-valid, v1.3-required), config fallback to 200 if the card/bridge misbehaves (track A, A2.5) |
-
-## 4. Combined milestone plan
-
-Two tracks run in parallel from M3 on (core/protocol vs UI/tooling); validation items land
-in the same commits as the production changes they verify. Full details and gate
-definitions (G0–G5) in track C.
-
-| # | Name | Content (core / UI / validation) | Demoable outcome |
+| # | Question | Answer | Effect on the plan |
 |---|---|---|---|
-| **M0** | Operator prerequisites | The §5 action list: vendor bridge/tooling + docs, incumbent eIM credentials, 2nd/3rd test eUICC ordered, SM-DP+ test access, missing GSMA docs, applet-vendor questions sent | Unblocked M1 |
-| **M1** | Ground truth & rig | PC/SC bridge bring-up incl. ES10b command mode; TLS suite/cert-type check; **eIM identity takeover** from the incumbent Erlang eIM; live-card probe + golden captures (taken at the eIM's ESipa choke point); dialect & capability matrix (`doc/ipae-dialect.md`); live-smoke gate script; v1.2 reference modules; CI lane 1; demo-friendly `pollingConfig` cadence set | Current eIM completes card-init + one PSMO on the **real card**; the three plan-critical unknowns (dialect, capabilities, transport model) answered in writing |
-| **M2** | Hardened baseline + simulator v1 | Tag registry completion; TLV/HTTP hardening (body-size cap at the HTTP layer, depth caps, verify-over-received-bytes); compact→graceful error; v1.2 EID error codes; DB migration machinery (`PRAGMA user_version`) + `work_fetch` ORDER BY + `euicc`-facility outcome fix; IPAe simulator (retrieval loop) + mock SM-DP+ extraction; `asn1tools` cross-check bootstrap; operator-module draft + event bus (backend only) | Same card behavior, provably; hostile-input tests green; first simulator-driven scenarios in CI |
-| **M3** | v1.2 framing cutover | Message-by-message re-framing of BF4F/BF50/BF3D/BF39/BF52 with corrected per-arm dialect handling; `esipa_v10_compat` per the M1 matrix; interpreter tables (both directions, incl. newly authored EUICCInfo2/DeviceInfo/IpaCapabilities tables) regenerated from the new **single-source schema**; dual-dialect fixtures; vendor-`EA` regression fence first | Real card runs card-init + enable/disable + ipaconfig in migrated framing; interpreter shows v1.2 fields. **The** risky milestone — per-message live gating |
-| **M4** | Result bookkeeping | seqNumber store + replay/gap rules incl. the **rollback second-EPR** case; persistent pending-package registry (survives eIM restart); `EimAcknowledgements` emission; `eimTransactionId` correlation everywhere; transposed SGP.33-3 behaviour suite; signing KATs | Card stops re-delivering after acks; replay/gap EPRs discarded-but-acked; SGP.33-3-derived tests green |
-| **M5** | Full catalogue + operator ASN.1 channel + storage | PSMO/eCO/edr v1.2 completion (`setDefaultDpAddress`, `configureImmediateEnable`, split edr criteria — **no JSON-dialect shims**); operator DER API + `eimopctl` CLI; event emit points + trace table + long-poll; **the one** DER-first storage migration (orders/results as BLOBs); live smoke ported to `eimopctl`; JSON REST default-off | Every order kind creatable via `eimopctl` over pure DER; live events + per-order trace watchable in a terminal against the real card |
-| **M6** | Download path + ES9+ errors | `eimTransactionId` trigger flow; `ProfileDownloadTriggerResult`; per-session download cache (matchingId/ctxParams1 closure); capability gating; structured ES9+ error surfacing (no more blanket 127); compact-restore **only if** M1 demanded it; SM-DS + CC-downloads descoped per D8/D9 | Indirect profile download end-to-end on the real card; SM-DP+ failures surface as mapped enums, visible in the trace |
-| **M7** | Live demo UI + desktop | JS TLV codec + builders + interpreter (golden parity with C++); order-creation page with live DER preview; live orders + protocol-timeline view; device pages on raw DER; bridge status indicator + "trigger poll"/"simulate roaming" buttons (bridge control endpoint); desktop webview app + single-command demo launcher | Browser **and** desktop app show an order walking created→queued→delivered→result(sig ✓/counter ✓)→acknowledged live, every message annotated field-by-field |
-| **M8** | Provisioning, security-on, custom orders | Spec-profile certificates (ECDSA P-256 TLS cert, CERT.EIM.ECDSA/TLS profiles); v1.2-complete `EimConfigurationData` incl. `trustedPublicKeyDataTls`; EPR signature verification ON for the real card; CustomIpaService facility + UI forms (vendor-confirmed arms, bridge-APDU fallback); recovery runbook rehearsed; second card in hand | Card re-provisioned with TLS-pinned config; verification enabled; BF7F orders round-trip (`isIpaeActive`, `getIpaeAppletVersion`) |
-| **M9** | Demo parity + conformance record | Demo-mode capture tool + simulator with real interpretation trees; remaining no-JSON tier-1 leftovers (text/plain stubs); conformance deviation + traceability docs; consolidated config reference; `doc/examples.md`/`doc/database.md` refresh; **no-JSON audit gate green** | Offline demo with full parity; auditable "JSON only on ES9+" statement; docs complete |
+| 1 | Transport model | **SCP81-style host agent** | GT-1 resolved in principle — but see the open question in §5.1: SCP81's own architecture puts the TLS client **inside the card**, which the vendor ASN.1 corroborates. Bridge scope rewritten (A6.1) |
+| 2 | eIM identity takeover | **Re-provision via signed deleteEim / memory reset — easy** | The credential-hunt blocker disappears. A0.2 becomes a short re-provisioning step; risk R3 removed |
+| 3 | Test cards | **One card, working perfectly** | Two-card procurement dropped. The recovery runbook (V5.3) becomes the sole protection — and is now cheap, because re-provisioning is easy |
+| 4 | SM-DP+ | Staged activation codes typed into the download form. **No indirect download for now** | The whole indirect relay (ESipa InitiateAuthentication / AuthenticateClient / GetBoundProfilePackage / CancelSession + the ES9+ session legs) drops out of scope. M6 shrinks from ~9–13 days to ~4–6. Compact-form restore mostly disappears |
+| 5 | CustomIpaService tags | No vendor info — **follow the `.asn` file** | Resolved by machine-derivation instead: 43 of 44 arms agree with X.690; the one mismatch is decode-only, so lenient decoding settles it (A7.3) |
+| 6 | Missing GSMA documents | **SGP.22 v2.7, SGP.23 v1.16, SGP.26 v3.0.2 committed** | Closes three open questions outright (204-vs-200, ES9+ binding rules, cert profiles) and supplies a defined eIM certificate pair. Residual: the SGP.26 key ZIP is not in the repo |
 
-**Effort estimate:** 86–114 focused engineer-days ≈ 17–23 engineer-weeks; with two
-developers (core vs UI/tooling, parallel from M3) roughly **10–13 calendar weeks**; single
-developer ~18–22 weeks. Swing factors: bridge availability (±1 week, M1) and
-`minimizeEsipaBytes` (±2 weeks, M6) — both resolved by the M1 probe.
+**Sign-offs recorded:** D4 JSON scope = Tier 3 · D8 (SM-DS) and D9 (confirmation codes)
+descoped · demo-grade security accepted **with the addition of mandatory TLS server
+authentication and SNI on ESipa** · JSON REST API retired after one default-off release.
 
-## 5. What only you can provide (M0 — start these now)
+### What the new documents settled
 
-1. **Vendor bridge/tooling + IPAe integration documentation.** Something already connected
-   this card to the vendor's Erlang eIM — obtain it before committing to build
-   `contrib/ipae_bridge.py` from scratch, and confirm the transport model (in-card TLS
-   over BIP vs SCP81-style host agent) with the applet vendor in writing.
-2. **Incumbent eIM credentials.** The card is almost certainly still associated with the
-   previous eIM. Obtain its `eimId`, eIM signing key (SK.EIM.ECDSA), current
-   `counterValue` and `associationToken` — or decide up-front to re-provision via a signed
-   `deleteEim` / memory reset. Without this, **every signed package fails** at M1.
-3. **≥2 identical test eUICCs** (ideally 3). The association with a single card is the one
-   asset a bad milestone can damage; procurement has lead time.
-4. **SM-DP+ test access**: staged test profiles / activation codes, and confirmation the
-   SM-DP+ accepts this eIM's TLS posture — the indirect-download demo depends on it.
-5. **Applet-vendor confirmations** for CustomIpaService: the eIM→card transport for BF7F,
-   the two suspect result tags (`getAndResetIPAdStateChange` '93' vs 'B3'; the [37]→[14]
-   request/result pairing), and `magicOk(85)` semantics.
-6. **Missing GSMA documents**: SGP.22 v2.x (multiple decisions lean on it), SGP.23 v1.15,
-   SGP.26 v3.0.2 (test certs/keys).
+* **HTTP 204 vs 200 — closed.** SGP.22 v2.7 §6.3: the Notification MEP **SHALL** be
+  `204 No Content` with an empty body; "other 2xx SHALL not be used". SGP.32 §6.1 makes
+  ESipa follow SGP.22 §6, and §6.4.1 Table 24 classifies `ESipa.HandleNotification` as
+  MEP Notification. Today `esipa_server.cpp:67` answers 200 with a content type set.
+* **A real SHALL-violation in the current code.** SGP.22 v2.7 §6.5.1.1: "HTTP messages for
+  ES9+ and ES11 SHALL not contain the `<JSON requestHeader>`." `src/es9p_client.cpp:37-41`
+  injects `body["header"]` on all five ES9+ functions, and `tests/test_eim.cpp:436` asserts
+  the violating behaviour. Fixed in A5.7.
+* **The eIM's ES9+ duty survives direct-only download.** SGP.32 §3.7 makes notification
+  delivery (direct to SM-DP+ vs via the eIM) an IPA configuration choice **independent** of
+  how the profile was downloaded. So `es9p_client` stays — reduced to `HandleNotification`.
+* **A defined eIM certificate pair exists.** SGP.26 v3.0.2 §3.6 specifies CERT.EIM.ECDSA
+  and CERT.EIM.TLS (serials, validity, `CN=eim.example.com`, `C=DE`, EKU serverAuth+clientAuth,
+  SAN `RID:2.999.20` + `DNS:eim.example.com`). The key material lives in a companion ZIP
+  that is **not** in the repo — see §5.
 
-## 6. Decisions needing your sign-off
+## 2. Where the code stands
 
-* **D4 JSON scope** — confirm Tier 3 (config file, internal DB columns, ES9+ envelope stay
-  JSON, invisible to you). If you also want the config file converted (INI/TOML), it is an
-  S-sized isolated change.
-* **D8 SM-DS descope** and **D9 confirmation-code descope** — confirm both are out of demo
-  scope.
-* **Security de-scopes for the demo** (each currently deliberate, listed in track A §A6 /
-  track C §risks): ES9+ TLS server verification is disabled today; eIM private key is an
-  unencrypted PEM re-read per signature; no SNI; no CRL/EID-scope chain checks; operator
-  channel auth is a demo-grade shared token on localhost. Confirm demo-grade is acceptable
-  or a hardening pass gets its own milestone.
-* **D6 fate of the JSON REST API** — default-off at M5, deleted one release later; confirm
-  no external consumer beyond `contrib/restop.py`/`tryme_*.sh`/webui exists.
+This remains a **completion, not a rewrite**.
 
-## 7. Top risks (full register in track C)
+* **ESipa is already ASN.1**: one `POST /gsma/rsp2/asn1`, one DER TLV per request, TLS on by
+  default; the JSON ESipa endpoints answer 501. Hand-rolled BER/DER codec (`src/tlv.cpp`).
+* **The dialect is a v1.0/v1.2 hybrid**: v1.0 framing for `BF50`/`BF3D`/`BF4F`, no
+  acknowledgements, no seqNumber checks, no `eimTransactionId`; `ProfileDownloadTriggerResult`
+  throws → HTTP 500. v1.2 pieces already exist (fallback PSMOs, the result interpreter — which
+  *already* carries a correct `ProfileDownloadTriggerResult` table at `asn1_interp.cpp:509`,
+  the vendor `EA` facility).
+* **The operator surface is JSON end-to-end**; there is no desktop app and no live-event hook.
+* **The ESipa TLS certificate is RSA** (`config/sample_ssl_cert.crt`: `rsaEncryption`,
+  2048-bit, `sha256WithRSAEncryption`). SGP.32 §2.6.3.2 mandates `TLS_ECDHE_ECDSA_*` suites
+  and §2.6.4.4 permits only `ecPublicKey` (prime256v1 or brainpoolP256r1) in CERT.EIM.TLS.
+  **The shipped certificate cannot satisfy a conformant IPA** — it fails in the handshake,
+  before anything reaches the log.
 
-| Risk | Why it matters | Mitigation |
+## 3. Architecture invariants
+
+1. **One wire format per surface.** ESipa: DER only, over TLS with server auth + SNI.
+   ES9+: SGP.22 JSON envelope, notification forwarding only, DER payload passed through
+   byte-identically. Operator channel: DER only. UI: decodes DER client-side.
+2. **Keep the hand-rolled TLV codec** (A-D1) — byte-exact passthrough is what keeps
+   eUICC/SM-DP+ signatures valid. Safety comes from hardening, fixtures, and an independent
+   `asn1tools` cross-check against the official module.
+3. **The eIM must keep working against the real card at every milestone** — one card, so
+   every milestone ends with the scripted live-smoke gate green, and the recovery runbook is
+   rehearsed before anything touches the card's eIM configuration.
+4. **Single schema source** for the interpreter tables (C++ and JS) and the tag registry;
+   handler, interpreter and UI change in lock-step commits.
+5. **Descoped code is not deleted.** The indirect-download relay must keep compiling and must
+   not regress; it is simply not invested in, not exercised by the demo, and not gated on.
+
+## 4. Decisions
+
+Decision ids are namespaced by track (**M-**master, **A-**track A, **B-**track B, **V-**track C)
+after the R2 id collision cleanup.
+
+| # | Decision | Resolution |
 |---|---|---|
-| Card speaks v1.0-hybrid, not strict v1.2 | Strict cutover would break the only real client | M1 probe first; `esipa_v10_compat` per-arm leniency; per-message live gating at M3 |
-| Card still associated with the old eIM | Every signed package fails until identity/counter takeover | M0 action 2; documented takeover/recovery ladder before M1 |
-| Transport model unknown (in-card TLS vs host agent) | Shapes the entire bridge and the TLS-pinning provisioning | M1 pins it empirically; both models documented with distinct bring-up paths |
-| TLS handshake failure at first contact | SGP.32 mandates ECDHE-**ECDSA** suites; an RSA sample cert fails silently | M1 checklist: cert key-type + `openssl s_client` with mandated suites; ECDSA P-256 cert generated before provisioning |
-| Hand-rolled TLV pitfalls | BER-lenient parse + DER re-encode → signatures verified over re-encoded bytes fail as "invalid signature" | Verify-over-received-bytes fix; hostile-input tests; ASan lane; `asn1tools` cross-check |
-| CustomIpaService unknowns | No defined eIM transport; two suspect tag derivations | Vendor confirmation gates the ESipa path; bridge-APDU fallback keeps the demo |
-| Single-card rig fragility | Counter desync / provisioning accident can brick the association | Recovery runbook incl. ES10b bridge commands (BF55/BF57/BF64); ≥2 cards; simulator keeps development unblocked |
+| M-D1 | TLV codec strategy | Keep hand-rolled; harden, fixture, cross-check with `asn1tools` |
+| M-D2 | Compact forms (`minimizeEsipaBytes`) | **Mostly dropped.** The session-leg compacts are indirect-only. Required: the S-sized "never HTTP 500 on a compact message" degrade, plus the eDR encoder rule (truncated CI PK Identifier) which §2.11.1.2 imposes regardless of download mode. `CompactOtherSignedNotification` restore is a cheap optional add |
+| M-D3 | CustomIpaService (BF7F) transport | **Bridge APDU path is now primary** — the host agent already talks to the IPAeService applet, which is what BF7F was designed for ("interface between IPAeService applet and IPAe applet", vendor `.asn:15`). The signed ESipa vendor arm becomes an optional later addition |
+| M-D4 | "No JSON" scope | **Tier 3, signed off.** No JSON on any wire except ES9+; DER is the stored source of truth; JSON remains only in `config/eim.json`, internal DB convenience columns and the ES9+ envelope |
+| M-D5 | Operator channel | Operator ASN.1 module over `POST /op/asn1`, reusing SGP.32 v1.2 types verbatim |
+| M-D6 | Live updates | ASN.1 long-poll (`pollEvents`) over an in-process event bus |
+| M-D7 | Desktop app | C++ webview wrapper; Linux (webkit2gtk) first |
+| M-D8 | SM-DS / `contactSmds` | **Descoped.** Rejected at create, form gated off, defined ESipa error if a DS-bound session arrives |
+| M-D9 | Confirmation-code downloads | **Descoped.** CC-flagged activation codes rejected at create |
+| M-D10 | HandleNotification HTTP status | **204 No Content, empty body** — now a citable SHALL (SGP.22 §6.3). Config fallback to 200 retained, default off |
+| M-D11 | Transport model | **SCP81-style host agent** confirmed by the operator. Where TLS terminates (in-card vs in-agent) is an M1 probe — see §5.1 |
+| M-D12 | Download mode | **Direct only.** Indirect relay descoped but kept compiling. `indirectProfileDownload [9]` **omitted** from EimConfigurationData (it is a presence flag with no false encoding) |
+| M-D13 | ESipa TLS | **Server authentication mandatory; SNI implemented** to SGP.32 §2.6.5's conditional SHALLs (the section makes support a SHOULD; opting in makes its rules binding). ECDSA certificate required |
+
+## 5. Remaining operator actions
+
+Six of six prerequisites are answered. Four things remain, two of which are decisions only
+you can make.
+
+### 5.1 Confirm where TLS terminates — and which CA the card trusts
+
+You said TLS is "set up on the eUICC/IPA side" and that you will generate the eIM chain.
+Two questions follow, and they change what you generate:
+
+* **Where does the TLS client run?** In classic SCP81 (GlobalPlatform Amendment B) the
+  *card* is the HTTP/TLS client and the host agent only provides the bearer. The vendor
+  ASN.1 corroborates this: it has **no arm anywhere that moves an HTTP body into or out of
+  the card** — the only bulk arms are `customIpaProfileDownload` (inbound BPP) and the
+  opaque download-error blob. SGP.32 §2.11.1.1.1's NOTE ("`trustedCertificateTls` is needed
+  if the IoT Device uses the IPAe" while "the IPAd MAY ignore this field") only makes sense
+  if code inside the eUICC validates the server certificate. **If TLS is in-card, the card
+  needs your eIM chain's anchor provisioned in `trustedPublicKeyDataTls`,** and the card —
+  not the agent — sends SNI. A0.1's probe O1 settles it in minutes: a `91 XX` status word
+  followed by a FETCH yielding OPEN CHANNEL means in-card TLS; a persistent `90 00` with no
+  proactive session means the agent terminates TLS.
+* **Which CA must the eIM chain to?** SGP.32 §2.7.3 leaves eIM certificate issuance out of
+  scope — "this CA MAY be public or private" — so any chain works *provided the card trusts
+  it*. If the card already carries a trust anchor, the eIM certificate must chain to that
+  one. If it carries the SGP.26 Variant O test CI, the SGP.26 ZIP (below) gives you a
+  ready-made pair.
+
+### 5.2 Generate the eIM certificates to the SGP.32 §2.6.4.4 profile
+
+The shipped sample is RSA and cannot work. CERT.EIM.TLS requires:
+
+* `ecPublicKey`, **prime256v1 or brainpoolP256r1** — match the curve your card's CI chain uses;
+* `CN = <eimId>` **and** `C = <country>`, both mandatory;
+* `keyUsage` critical = `digitalSignature`;
+* `subjectAltName` non-critical with **at least one dNSName and exactly one registeredID**;
+* authority key identifier present, non-critical.
+
+Pick the eIM FQDN now — it becomes the SAN dNSName, the SNI value the IPA sends, and the
+`eim_id`. **If you set `eim_id_type = fqdn`, then `eimFqdn [1]` must be omitted from
+EimConfigurationData** (§2.11.1.1.1: "SHALL NOT be provided if eimIdType is eimIdTypeFqdn").
+The current `eim_id` is the placeholder `"eIM"`.
+
+### 5.3 Obtain the SGP.26 companion ZIP (optional but high value)
+
+`SGP.26_v3.x-YYYYMMDD_Files.ZIP` carries all certificates, CRLs and keys; the PDF has none.
+It would give you a conformant CERT.EIM.TLS/CERT.EIM.ECDSA pair off the shelf and let the
+test fixtures be signed with real GSMA test keys instead of generated ones.
+
+### 5.4 Confirm the SM-DP+ TLS posture for the agent
+
+Under direct download the **host agent**, not the eIM, connects to the SM-DP+ — so the
+"ES9+ TLS verification off" sign-off (which applies to the eIM's notification-forwarding
+client) does not carry over. Confirm which SM-DP+ your staged activation codes point at,
+that its FQDN resolves from the agent host, and what CA its TLS certificate chains to.
+
+## 6. Milestone plan
+
+M0 is gone — its content is answered. TLS/SNI moves to the front because it gates the very
+first contact. M6 shrinks with indirect dropped. Re-provisioning is now easy, so the former
+"risky provisioning" milestone loses its danger and moves earlier.
+
+| # | Name | Content | Demoable outcome |
+|---|---|---|---|
+| **M1a** | Certificates & TLS bring-up | Choose the eIM FQDN/eimId; generate the §2.6.4.4 ECDSA chain (A6.2); switch the ESipa server to the `SSL_CTX` callback constructor with mandated-suite pinning, TLS 1.2 floor and **SNI** (A6.4); verify with `openssl s_client -servername` restricted to the mandated suites | The eIM presents a conformant, SNI-selected ECDSA certificate; the handshake a real IPA would attempt succeeds from a test client |
+| **M1b** | Ground truth on the card | Bridge bring-up (A6.1) incl. ES10b mode; probe O1 to settle where TLS terminates; re-provision the card to this eIM (A0.2); golden captures at the ESipa choke point; dialect + capability matrix; notification-mode probe (§3.7 2a vs 2b); live-smoke gate script | Card polls this eIM over TLS and completes card-init + one PSMO; the dialect, capabilities and transport model are recorded facts |
+| **M2** | Hardened baseline + simulator | Tag registry; TLV/HTTP hardening (body cap at the HTTP layer, not in `Tlv::parse` — the BPP is re-parsed); compact→graceful error; v1.2 EID errors; DB migration machinery, `work_fetch` ordering + the non-destructive `work_bind` fix; IPAe simulator; `asn1tools` cross-check | Same card behaviour, provably; hostile-input tests green; first simulator scenarios in CI |
+| **M3** | v1.2 framing cutover | Message-by-message re-framing of BF4F/BF50/BF3D/BF52 (**note: `BF3D → BF50` is two levels, not three** — A2.5); 204 empty responses; interpreter tables regenerated from the single schema source; vendor `EA` fence first | Card runs card-init, enable/disable and ipaconfig in v1.2 framing. The risky milestone — per-message live gating |
+| **M4** | Result bookkeeping | seqNumber store incl. the rollback second-EPR case; restart-surviving pending-package registry; acknowledgements; `eimTransactionId` plumbing (now load-bearing — it is the *only* download correlation key the eIM controls); dispatch determinism | Card stops re-delivering after acks; replay/gap EPRs discarded-but-acked; SGP.33-3 behaviour suite green |
+| **M5** | Full catalogue + operator channel | PSMO/eCO/eDR v1.2 completion incl. the truncated CI PK Identifier rule; operator DER API + `eimopctl`; event bus, emit points, trace table, long-poll; the single DER-first storage migration; JSON REST default-off | Every order kind creatable over pure DER; live events and per-order trace in a terminal against the real card |
+| **M6** | Direct download | `ProfileDownloadTriggerRequest` with `eimTransactionId`; `ProfileDownloadTriggerResult` (**the blocking defect today** — it throws → HTTP 500 → order aborted); per-facility download timeout; ES9+ notification forwarding conformance (User-Agent, no requestHeader) | A staged activation code typed into the UI installs a profile on the real card, and the result is reported and interpreted |
+| **M7** | Live demo UI + desktop | JS TLV/builders/interpreter with golden parity; order page with live DER preview; live orders + protocol timeline; device pages on raw DER; bridge status + rig controls; desktop app + one-command demo launcher | Browser **and** desktop show an order walking created → queued → delivered → result → acknowledged, live, fully annotated |
+| **M8** | Custom orders + security-on | CustomIpaService via the bridge (`.asn`-verbatim, per-direction arm tables, lenient decode of the one inconsistent result tag); EPR signature verification ON; chain hardening | BF7F orders round-trip (`isIpaeActive`, `getIpaeAppletVersion`); verification enabled against the real card |
+| **M9** | Demo parity + conformance record | Demo capture tool and simulator with real interpretation trees; text/plain 501 stubs; conformance + traceability docs; consolidated config reference; `examples.md`/`database.md` refresh | Offline demo with full parity; no-JSON audit green; deviations documented |
+
+**Effort:** ~70–92 focused engineer-days ≈ 14–18 engineer-weeks (down from 86–114 — indirect
+download, compact restore and the second-card work are gone). Two developers ≈ **8–11
+calendar weeks**; single developer ~15–18 weeks. Remaining swing factor: the bridge (±1 week
+at M1b), and a larger one if probe O1 returns in-card TLS with no existing vendor bearer
+tooling.
+
+## 7. Top risks
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| **TLS/cert misconfiguration blocks first contact** — RSA sample cert vs mandated ECDHE-ECDSA; wrong curve; chain the card does not trust | high | M1a happens *before* any card contact: conformant ECDSA chain + `openssl s_client` verification with `-servername` and restricted ciphersuites. §5.1's anchor question answered first |
+| **Card speaks v1.0-hybrid, not strict v1.2** | high | M1b probe first; per-arm `esipa_v10_compat` leniency; per-message live gating at M3 |
+| **One card is now the only card** — a provisioning accident or counter desync stops all hardware gating | high | Recovery runbook rehearsed before M1b (and it is cheap now: deleteEim / memory reset). Note SGP.22 §3.5 — a memory reset does **not** reset notification sequence numbers. The simulator keeps development unblocked while the rig is down |
+| **No vendor arm moves HTTP bodies in/out of the card** — the host-agent model has an unexplained gap | high | Probe O1 at M1b settles in-card vs host TLS; if in-card, the bearer is the vendor's own SCP81/BIP mechanism and the agent's job shrinks to relaying bytes (§5.1) |
+| **Direct download leaves the eIM nearly blind** — it sees only the trigger and the result, so a failed download has little detail | medium | The demo compensates by surfacing the trigger→result timeline, notification arrivals and, where available, the vendor download arms via the bridge (track B, U4.3) |
+| Hand-rolled TLV pitfalls (verify over re-encoded bytes, same-tag misdispatch) | high | Verify over received bytes; hostile-input tests; ASan; independent `asn1tools` cross-check |
+| `work_bind` overwrites an existing binding | medium | Made non-destructive at M2 (A3.3) — under direct-only a PIR arriving on the same connection would otherwise silently steal the download order's correlation |

@@ -25,6 +25,35 @@ Goals:
 
 Sizing convention: **S** < 0.5 day, **M** = 1–3 days, **L** > 3 days.
 
+## 0. Execution status
+
+Implemented on `claude/sgp32v1-2-ASN1` (all builds green, ctest 8/8 incl. the
+`asn1tools` cross-check):
+
+* **M1a** done — TLS/SNI server (SSL_CTX callback, mandated ECDSA-GCM suites,
+  strict-SNI option), parameterized `contrib/make_eim_certificate.sh`, demo
+  chain for the fixed identity committed.
+* **M2** done — DB migration machinery, TLV/HTTP hardening, official v1.2
+  ASN.1 module extracted/validated, `asn1_crosscheck.py` oracle,
+  non-destructive tid-first `work_bind`.
+* **M3** done — v1.2 ESipa framing cutover (two-level BF3D, BF50 v1.2
+  shapes, 204 responses, per-arm dispatch), interpreter sync.
+* **M4** done — seqNumber store, EimAcknowledgements, restart-surviving
+  pending-package registry, eimTransactionId correlation, order lifetime.
+* **M6** done — direct download path (trigger result handling, per-facility
+  timeout), ES9+ conformance (no requestHeader, User-Agent, 204).
+* **M5** done — v1.2 catalogue completion; event bus + persistent protocol
+  trace; **operator ASN.1 channel** (`/op/asn1`, `EimOperatorDefinitions.asn`)
+  incl. custom orders (ipaconfig DER passthrough, euicc parameter ops) and
+  full device card detail; `eimopctl` CLI; JSON REST default-off
+  (`rest_json_enable`).
+* **M7** done in its web form — JS TLV codec + operator-channel client, the
+  web UI runs entirely on DER with live event-driven updates and a live
+  protocol timeline; desktop delivery via `contrib/run_demo.sh`
+  (Chromium `--app` window). A native webview wrapper remains optional.
+* **M1b, M8 (BF7F bridge, signature-verification-on), M9** remain — they
+  need the physical PC/SC rig and the real card.
+
 ---
 
 ## 1. Operator answers (R2)

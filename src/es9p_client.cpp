@@ -34,11 +34,10 @@ std::pair<int, Json> make_req_json(const std::string &base_url, const std::strin
     std::string origin = make_http_prefix() + base_url;
     std::string path = "/gsma/rsp2/es9plus/" + function;
 
-    // Add a request header (see also: GSMA SGP.22 6.5.1.3)
-    body["header"] = Json{
-        {"functionRequesterIdentifier", config().eim_id},
-        {"functionCallIdentifier", pid},
-    };
+    // SGP.22 v2.7 6.5.1.1: "HTTP messages for ES9+ and ES11 SHALL not
+    // contain the <JSON requestHeader>" - the header member belongs to
+    // ES2+/ES4/... functions only, never to ES9+.
+    (void)pid;
     std::string req_body = body.dump();
 
     httplib::Client client(origin);
@@ -48,8 +47,12 @@ std::pair<int, Json> make_req_json(const std::string &base_url, const std::strin
     client.set_connection_timeout(10, 0);
     client.set_read_timeout(60, 0);
 
+    // SGP.22 v2.7 6.2: the request SHALL carry a User-Agent (the eIM plays
+    // the LPA role on ES9+', SGP.32 section 6; extra information may follow
+    // a semicolon) and the X-Admin-Protocol header.
     httplib::Headers headers = {
         {"X-Admin-Protocol", "gsma/rsp/v2.1.0"},
+        {"User-Agent", "gsma-rsp-lpad; onomondo-eim"},
     };
 
     LOG_DEBUG("Tx ES9+ JSON, URL=", origin, path, ", ReqBody=", req_body);

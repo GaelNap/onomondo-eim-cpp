@@ -705,22 +705,43 @@ HandlerResult handle_getEimPackage(const std::string &pid, const Tlv &request)
         };
 
         if (work->facility == "download") {
-            // The first time we see a TransactionId is in the SMDP+ response
-            // to the initiateAuthenticationRequest
-            if (work->order.is_object() && work->order.contains("download") &&
-                work->order["download"].is_object() &&
-                work->order["download"].contains("activationCode") &&
-                work->order["download"]["activationCode"].is_string()) {
-                db::work_update(pid, Json::object());
-                // ProfileDownloadTriggerRequest ::= [84] SEQUENCE {
-                //   profileDownloadData [0] ProfileDownloadData }
-                // with ProfileDownloadData alternative activationCode [0]
-                Tlv activation_code = Tlv::make_string(
-                    tag::CTX_0, work->order["download"]["activationCode"].get<std::string>());
-                Tlv profile_download_data =
-                    Tlv::make(tag::CTX_C0, std::vector<Tlv>{activation_code});
-                response_alternative = Tlv::make(tag::ProfileDownloadTriggerRequest,
-                                                 std::vector<Tlv>{profile_download_data});
+            // ProfileDownloadTriggerRequest ::= [84] SEQUENCE {
+            //   profileDownloadData [0] ProfileDownloadData OPTIONAL,
+            //   eimTransactionId [2] TransactionId OPTIONAL }
+            // The [0] tags a CHOICE, so it is EXPLICIT: the wire is
+            // BF54 { A0 { <alternative> } 82 <tid> }. Under DIRECT download
+            // the eimTransactionId is the ONLY correlation handle the eIM
+            // controls (2.11.1.3: the IPA SHALL echo it in the result) - the
+            // eIM never sees the SM-DP+ TransactionId.
+            std::optional<Tlv> download_data;
+            const Json &order = work->order;
+            if (order.is_object() && order.contains("download") &&
+                order["download"].is_object()) {
+                const Json &dl = order["download"];
+                if (dl.contains("activationCode") && dl["activationCode"].is_string()) {
+                    download_data = Tlv::make(
+                        tag::CTX_C0,
+                        std::vector<Tlv>{Tlv::make_string(
+                            tag::CTX_0, dl["activationCode"].get<std::string>())});
+                } else if (dl.contains("contactDefaultSmdp") &&
+                           dl["contactDefaultSmdp"].is_boolean() &&
+                           dl["contactDefaultSmdp"].get<bool>()) {
+                    download_data = Tlv::make(
+                        tag::CTX_C0, std::vector<Tlv>{Tlv::make_null(tag::CTX_1)});
+                }
+            }
+            if (download_data) {
+                Bytes eim_transaction_id = random_bytes(16);
+                std::string tid_hex = binary_to_hex(eim_transaction_id);
+                db::work_bind(pid, tid_hex);
+                db::work_update(pid, Json{{"eimTransactionId", tid_hex}});
+                // Registry entry so the BF54 result finds this order across
+                // reconnects and eIM restarts (counterValue not applicable).
+                db::pending_package_add(tid_hex, eid_hex, 0, work->resource_id);
+                response_alternative = Tlv::make(
+                    tag::ProfileDownloadTriggerRequest,
+                    std::vector<Tlv>{*download_data,
+                                     Tlv::make(tag::CTX_2, eim_transaction_id)});
             } else {
                 response_alternative = package_error("badOrder");
             }
@@ -932,21 +953,61 @@ void handle_euiccPackageResult(const std::string &pid, const Tlv &package_result
 }
 
 // GSMA SGP.32 v1.2, section 2.11.2.3: ProfileDownloadTriggerResult (BF54)
-// reports the outcome of a DIRECT profile download. Full support (result
-// correlation via eimTransactionId, both arms decoded into the order
-// outcome) lands with the direct-download milestone; until then the order
-// is finished with a distinct error - never an HTTP 500 that would abort
-// the whole exchange.
+// reports the outcome of a DIRECT profile download:
+//   [84] SEQUENCE { eimTransactionId [2] OPTIONAL, CHOICE {
+//     profileInstallationResult [55] ProfileInstallationResult,
+//     profileDownloadError SEQUENCE { profileDownloadErrorReason [0]
+//       INTEGER { ecallActive(104), undefinedError(127) },
+//       errorResponse OCTET STRING OPTIONAL } } }
+// The eIM's duty here is correlation and outcome recording ONLY
+// (5.14.6/5.14.7: "manage the eIM Packages pending for the eUICC"): in
+// direct mode the IPA posts the ES9+ HandleNotification itself (3.2.3.1
+// step 14) - forwarding from this path would risk double delivery.
 void handle_profileDownloadTriggerResult(const std::string &pid, const Tlv &result,
                                          const Bytes &debug_encoded)
 {
     std::optional<Tlv> tid = result.find(tag::CTX_2);
-    db::WorkItem work = must_pickup(pid, tid ? binary_to_hex(tid->value) : "");
-    db::device_touch(work.eid_value, "PROFILE DOWNLOAD TRIGGER RESULT");
-    LOG_NOTICE("ProfileDownloadTriggerResult received (direct download support pending), "
-               "Pid=", pid);
-    db::work_finish(pid, procedure_error("profileDownloadTriggerResultUnsupported"),
-                    binary_to_hex(debug_encoded));
+    std::string tid_hex = tid ? binary_to_hex(tid->value) : "";
+
+    Json outcome;
+    if (std::optional<Tlv> pir = result.find(tag::ProfileInstallationResult)) {
+        outcome = rest_utils::profileInstallationResult_to_outcome(*pir);
+    } else if (std::optional<Tlv> error = result.find(tag::SEQUENCE)) {
+        std::optional<Tlv> reason = error->find(tag::CTX_0);
+        Json entry = Json{{"profileDownloadErrorReason",
+                           rest_utils::named_integer(reason ? reason->as_integer() : 127,
+                                                     {{104, "ecallActive"},
+                                                      {127, "undefinedError"}})}};
+        // 2.11.2.3: the errorResponse content for a JSON-bound ES9+ error is
+        // FFS - keep it opaque.
+        if (std::optional<Tlv> error_response = error->find(tag::OCTET_STRING))
+            entry["errorResponse"] = binary_to_hex(error_response->value);
+        outcome = Json::array({Json{{"profileDownloadError", entry}}});
+    } else {
+        outcome = Json::array({Json{{"profileDownloadError",
+                                     Json{{"profileDownloadErrorReason", "undefinedError"}}}}});
+    }
+
+    std::optional<db::WorkItem> work = db::work_pickup(pid, tid_hex);
+    if (work) {
+        db::device_touch(work->eid_value, "PROFILE DOWNLOAD TRIGGER RESULT");
+        db::work_finish(pid, outcome, binary_to_hex(debug_encoded));
+        return;
+    }
+    // Late result (reconnect under a new pid + lost binding, or an eIM
+    // restart): the registry still knows the order.
+    if (!tid_hex.empty()) {
+        if (std::optional<db::PendingPackage> registered = db::pending_package_find(tid_hex)) {
+            db::device_touch(registered->eid_value, "PROFILE DOWNLOAD TRIGGER RESULT");
+            LOG_NOTICE("Late ProfileDownloadTriggerResult appended to order ",
+                       registered->resource_id, ", Pid=", pid);
+            db::rest_append_outcome(registered->resource_id, outcome);
+            db::pending_package_remove(tid_hex);
+            return;
+        }
+    }
+    LOG_NOTICE("ProfileDownloadTriggerResult matches no order, TransactionId=", tid_hex,
+               ", Pid=", pid);
 }
 
 // GSMA SGP.32 v1.2, section 6.3.2.7:

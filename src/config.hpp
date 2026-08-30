@@ -79,6 +79,12 @@ struct Config {
     long counter_value = 1;
     bool consumer_euicc = true;
     long rest_timeout_stuck = 300;
+    // A direct download waits on a card + SM-DP+ round trip; its order must
+    // not be force-finished on the generic stuck timeout.
+    long rest_timeout_download = 1800;
+    // Grace period before a pending work item under a re-polling connection
+    // is force-finished as stuckOrder (SGP.32 3.1.1.1 keep-alive polling).
+    long work_grace = 60;
     long rest_timeout_noshow = 1800;
     long rest_timeout_expired = 86400;
     std::vector<std::string> root_ci_certs;

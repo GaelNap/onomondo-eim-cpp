@@ -67,6 +67,8 @@ Config Config::load(const std::string &path)
     cfg.counter_value = j.value("counter_value", cfg.counter_value);
     cfg.consumer_euicc = j.value("consumer_euicc", cfg.consumer_euicc);
     cfg.rest_timeout_stuck = j.value("rest_timeout_stuck", cfg.rest_timeout_stuck);
+    cfg.rest_timeout_download = j.value("rest_timeout_download", cfg.rest_timeout_download);
+    cfg.work_grace = j.value("work_grace", cfg.work_grace);
     cfg.rest_timeout_noshow = j.value("rest_timeout_noshow", cfg.rest_timeout_noshow);
     cfg.rest_timeout_expired = j.value("rest_timeout_expired", cfg.rest_timeout_expired);
     if (j.contains("root_ci_certs")) {

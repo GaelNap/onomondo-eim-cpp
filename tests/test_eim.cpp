@@ -453,7 +453,8 @@ static void test_download_flow(int esipa_port, int rest_port)
     CHECK_EQ(es9_request["smdpAddress"], smdp_address);
     CHECK_EQ(es9_request["euiccChallenge"], base64_encode(challenge));
     CHECK_EQ(es9_request["euiccInfo1"], base64_encode(euicc_info1.encode()));
-    CHECK_EQ(es9_request["header"]["functionRequesterIdentifier"], config().eim_id);
+    // SGP.22 v2.7 6.5.1.1: no JSON requestHeader on ES9+.
+    CHECK(!es9_request.contains("header"));
 
     // the ESipa response carries the SM-DP+ data
     Tlv esipa_response =
@@ -582,6 +583,182 @@ static void test_eid_validation_and_compact_degrade(int esipa_port, int rest_por
     CHECK(res && res->status == 413);
 }
 
+
+// Direct profile download (SGP.32 3.2.3.1): the eIM sends the BF54 trigger
+// with an eimTransactionId and receives the BF54 result - it never talks to
+// the SM-DP+ in this flow (the IPA posts the ES9+ notification itself).
+static void test_direct_download(int esipa_port, int rest_port)
+{
+    const std::string eid_hex = "89882119900000000000000000000088";
+    httplib::Client rest_client("127.0.0.1", rest_port);
+    httplib::Client esipa_client("127.0.0.1", esipa_port);
+    esipa_client.set_keep_alive(true);
+    httplib::Headers headers = {{"X-Admin-Protocol", "gsma/rsp/v2.1.0"}};
+
+    // contactSmds is rejected at create (M-D8: no ES11' client).
+    httplib::Result rejected = rest_client.Post(
+        "/download/create/",
+        "{\"eidValue\":\"" + eid_hex + "\",\"order\":{\"download\":{\"contactSmds\":{}}}}",
+        "application/json");
+    CHECK(rejected && rejected->status == 400);
+
+    // A confirmation-code-protected activation code is rejected at create
+    // (M-D9: the eIM does not compute hashCc).
+    rejected = rest_client.Post(
+        "/download/create/",
+        "{\"eidValue\":\"" + eid_hex +
+            "\",\"order\":{\"download\":{\"activationCode\":"
+            "\"1$smdp.example.com$CODE$$1\"}}}",
+        "application/json");
+    CHECK(rejected && rejected->status == 400);
+
+    // Create a direct download order with a plain activation code.
+    httplib::Result created = rest_client.Post(
+        "/download/create/",
+        "{\"eidValue\":\"" + eid_hex +
+            "\",\"order\":{\"download\":{\"activationCode\":"
+            "\"1$smdp.example.com$MATCH\"}}}",
+        "application/json");
+    CHECK(created && created->status == 303);
+    if (!created)
+        return;
+    std::string location = created->get_header_value("Location");
+    std::string resource_id = location.substr(std::string("/download/lookup/").size());
+
+    // Complete the card-init orders quickly: poll them away on separate
+    // connections (fresh pids) so the download is the next new order...
+    // simpler: the download order was created first for THIS eid, so the
+    // very first poll returns it - but auto-registration also queues the
+    // card-init orders at first contact, and those were created earlier by
+    // rest row order? No: the download order was created BEFORE the device
+    // was ever seen, so device_touch on the first poll queues card-init
+    // orders AFTER it - the download is delivered first (ORDER BY rowid).
+    Bytes eid = hex_to_binary(eid_hex);
+    Bytes poll = Tlv::make(tag::GetEimPackageRequest,
+                           std::vector<Tlv>{Tlv::make(tag::APP_ICCID, eid)})
+                     .encode();
+    httplib::Result package = esipa_client.Post(
+        "/gsma/rsp2/asn1", headers, std::string(poll.begin(), poll.end()),
+        "application/x-gsma-rsp-asn1");
+    CHECK(package && package->status == 200);
+    if (!package)
+        return;
+    Tlv response_tlv = Tlv::parse_all(Bytes(package->body.begin(), package->body.end()));
+    CHECK_EQ(response_tlv.tag, tag::GetEimPackageResponse);
+    // ProfileDownloadTriggerRequest: BF54 { A0 { 80 <AC> } 82 <tid> }
+    Tlv trigger = response_tlv.get(tag::ProfileDownloadTriggerRequest);
+    Tlv download_data = trigger.get(tag::CTX_C0);
+    Tlv activation_code = download_data.get(tag::CTX_0);
+    CHECK_EQ(activation_code.as_string(), "1$smdp.example.com$MATCH");
+    Tlv eim_tid = trigger.get(tag::CTX_2);
+    CHECK_EQ(eim_tid.value.size(), static_cast<size_t>(16));
+
+    // While the download is pending, a re-poll on the SAME connection must
+    // NOT destroy the order: the card gets "no package available".
+    httplib::Result repoll = esipa_client.Post(
+        "/gsma/rsp2/asn1", headers, std::string(poll.begin(), poll.end()),
+        "application/x-gsma-rsp-asn1");
+    CHECK(repoll && repoll->status == 200);
+    if (repoll) {
+        Bytes body(repoll->body.begin(), repoll->body.end());
+        CHECK_EQ(binary_to_hex(body), "BF4F03020101"); // noEimPackageAvailable
+    }
+    httplib::Result pending = rest_client.Get(location);
+    CHECK(pending && Json::parse(pending->body)["status"] == "work");
+
+    // The card reports the result: BF50 { 5A eid, BF54 { 82 tid, BF37 PIR } }.
+    Tlv metadata = Tlv::make(
+        tag::NotificationMetadata,
+        std::vector<Tlv>{Tlv::make_integer(tag::CTX_0, 12),
+                         Tlv::make_string(tag::UTF8STRING, "smdp.example.com")});
+    Tlv pir_data = Tlv::make(tag::ProfileInstallationResultData,
+                             std::vector<Tlv>{Tlv::make(tag::CTX_0, hex_to_binary("A1B2C3")),
+                                              metadata,
+                                              Tlv::make(tag::SEQUENCE, std::vector<Tlv>{})});
+    Tlv pir = Tlv::make(tag::ProfileInstallationResult, std::vector<Tlv>{pir_data});
+    Tlv trigger_result =
+        Tlv::make(tag::ProfileDownloadTriggerResult,
+                  std::vector<Tlv>{Tlv::make(tag::CTX_2, eim_tid.value), pir});
+    Bytes provide = Tlv::make(tag::ProvideEimPackageResult,
+                              std::vector<Tlv>{Tlv::make(tag::APP_ICCID, eid), trigger_result})
+                        .encode();
+    httplib::Result provided = esipa_client.Post(
+        "/gsma/rsp2/asn1", headers, std::string(provide.begin(), provide.end()),
+        "application/x-gsma-rsp-asn1");
+    CHECK(provided && provided->status == 200);
+
+    // The order finished with the installation result as outcome.
+    httplib::Result done = rest_client.Get(location);
+    CHECK(done && done->status == 200);
+    if (done) {
+        Json status = Json::parse(done->body);
+        CHECK_EQ(status["status"], "done");
+        CHECK(status["outcome"].dump().find("profileInstallationResult") != std::string::npos);
+    }
+
+    // An error-arm result on a fresh order: profileDownloadError with
+    // reason ecallActive(104) and an opaque errorResponse.
+    created = rest_client.Post(
+        "/download/create/",
+        "{\"eidValue\":\"" + eid_hex +
+            "\",\"order\":{\"download\":{\"contactDefaultSmdp\":true}}}",
+        "application/json");
+    CHECK(created && created->status == 303);
+    location = created->get_header_value("Location");
+    httplib::Client esipa_client2("127.0.0.1", esipa_port);
+    esipa_client2.set_keep_alive(true);
+    package = esipa_client2.Post("/gsma/rsp2/asn1", headers,
+                                 std::string(poll.begin(), poll.end()),
+                                 "application/x-gsma-rsp-asn1");
+    CHECK(package && package->status == 200);
+    if (!package)
+        return;
+    response_tlv = Tlv::parse_all(Bytes(package->body.begin(), package->body.end()));
+    // Depending on what is still queued this may be a card-init order; poll
+    // until the BF54 contactDefaultSmdp trigger appears.
+    for (int i = 0; i < 4 && !response_tlv.find(tag::ProfileDownloadTriggerRequest); i++) {
+        httplib::Client drain("127.0.0.1", rest_port); // separate pid per drain
+        httplib::Client esipa_drain("127.0.0.1", esipa_port);
+        package = esipa_drain.Post("/gsma/rsp2/asn1", headers,
+                                   std::string(poll.begin(), poll.end()),
+                                   "application/x-gsma-rsp-asn1");
+        CHECK(package && package->status == 200);
+        response_tlv = Tlv::parse_all(Bytes(package->body.begin(), package->body.end()));
+    }
+    trigger = response_tlv.get(tag::ProfileDownloadTriggerRequest);
+    // contactDefaultSmdp: BF54 { A0 { 81 00 } 82 <tid> }
+    download_data = trigger.get(tag::CTX_C0);
+    CHECK(download_data.find(tag::CTX_1).has_value());
+    eim_tid = trigger.get(tag::CTX_2);
+    Tlv error_result = Tlv::make(
+        tag::ProfileDownloadTriggerResult,
+        std::vector<Tlv>{
+            Tlv::make(tag::CTX_2, eim_tid.value),
+            Tlv::make(tag::SEQUENCE,
+                      std::vector<Tlv>{Tlv::make_integer(tag::CTX_0, 104),
+                                       Tlv::make(tag::OCTET_STRING, hex_to_binary("DEAD"))})});
+    provide = Tlv::make(tag::ProvideEimPackageResult, std::vector<Tlv>{error_result}).encode();
+    // The result arrives via HandleNotificationEsipa (the other legal path):
+    // BF3D { BF50 { BF54 ... } } - two levels - answered 204.
+    Bytes via_notification =
+        Tlv::make(tag::HandleNotificationEsipa,
+                  std::vector<Tlv>{Tlv::parse_all(provide)})
+            .encode();
+    provided = esipa_client2.Post("/gsma/rsp2/asn1", headers,
+                                  std::string(via_notification.begin(), via_notification.end()),
+                                  "application/x-gsma-rsp-asn1");
+    CHECK(provided && provided->status == 204);
+    done = rest_client.Get(location);
+    CHECK(done && done->status == 200);
+    if (done) {
+        Json status = Json::parse(done->body);
+        CHECK_EQ(status["status"], "done");
+        std::string outcome = status["outcome"].dump();
+        CHECK(outcome.find("ecallActive") != std::string::npos);
+        CHECK(outcome.find("DEAD") != std::string::npos);
+    }
+}
+
 int main()
 {
     Config cfg;
@@ -610,6 +787,7 @@ int main()
     test_eid_validation_and_compact_degrade(esipa_port, rest_port);
     test_psmo_end_to_end(esipa_port, rest_port);
     test_download_flow(esipa_port, rest_port);
+    test_direct_download(esipa_port, rest_port);
 
     esipa_server.stop();
     rest_server.stop();

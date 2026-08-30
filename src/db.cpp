@@ -137,8 +137,13 @@ void mark_stuck(long timeout)
     long now = now_seconds();
     std::vector<std::string> stuck;
     {
-        Stmt stmt("SELECT resourceId FROM rest WHERE status='work' AND ?1 - timestamp > ?2");
-        stmt.bind(1, now).bind(2, timeout);
+        // Per-facility timeout: a direct download legitimately waits on a
+        // card + SM-DP+ round trip and uses the (longer) download timeout;
+        // everything else uses the generic stuck timeout.
+        Stmt stmt("SELECT resourceId FROM rest WHERE status='work' AND "
+                  "((facility='download' AND ?1 - timestamp > ?3) OR "
+                  " (facility!='download' AND ?1 - timestamp > ?2))");
+        stmt.bind(1, now).bind(2, timeout).bind(3, config().rest_timeout_download);
         while (stmt.step())
             stuck.push_back(stmt.column_text(0));
     }
@@ -308,14 +313,15 @@ void init(const std::string &db_path)
     // The work table only contains intermediate results. When the eIM is
     // restarted all work in progress is dropped intentionally, since such
     // state would have become inconsistent anyway.
-    exec("CREATE TABLE IF NOT EXISTS work ("
+    exec("DROP TABLE IF EXISTS work");
+    exec("CREATE TABLE work ("
          " pid TEXT PRIMARY KEY,"
          " resourceId TEXT NOT NULL,"
          " transactionId TEXT NOT NULL,"
          " eidValue TEXT NOT NULL,"
          " orderJson TEXT NOT NULL,"
-         " state TEXT NOT NULL)");
-    exec("DELETE FROM work");
+         " state TEXT NOT NULL,"
+         " createdAt INTEGER NOT NULL DEFAULT 0)");
 
     // The device table stores everything the eIM learns about a device from
     // the ESipa traffic: connection history and the card data collected
@@ -455,13 +461,34 @@ std::optional<WorkItem> work_fetch(const std::string &eid_value, const std::stri
 {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
 
-    // One process can only work on one work item at a time. If there is
-    // already a pending work item under the given PID, forcefully finish it.
+    // One connection works on one item at a time - but SGP.32 3.1.1.1 has
+    // the IPA polling on a keep-alive connection, so a re-poll while an
+    // item is legitimately outstanding must NOT destroy it:
+    //   * a pending direct download waits on the card + SM-DP+ and stays
+    //     pending until its own (long) timeout - the poll gets "nothing
+    //     new" instead;
+    //   * any other item survives a configurable grace period before it is
+    //     force-finished as stuckOrder (a lost/ignored response).
     {
-        Stmt check("SELECT pid FROM work WHERE pid=?1");
+        Stmt check("SELECT resourceId, createdAt, "
+                   "(SELECT facility FROM rest WHERE rest.resourceId = work.resourceId) "
+                   "FROM work WHERE pid=?1");
         check.bind(1, pid);
-        if (check.step())
+        if (check.step()) {
+            long age = now_seconds() - check.column_long(1);
+            std::string facility = check.column_text(2);
+            if (facility == "download") {
+                LOG_INFO("Work: download pending for this connection, no new work item, "
+                         "Pid=", pid);
+                return std::nullopt;
+            }
+            if (age <= config().work_grace) {
+                LOG_INFO("Work: item still within grace period (", age, "s), no new work "
+                         "item, Pid=", pid);
+                return std::nullopt;
+            }
             work_finish(pid, Json::array({Json{{"procedureError", "stuckOrder"}}}), "");
+        }
     }
 
     // Read the next pending REST resource from the rest table and create a
@@ -485,9 +512,13 @@ std::optional<WorkItem> work_fetch(const std::string &eid_value, const std::stri
     item.order = parse_json_or(stmt.column_text(2), Json());
     item.state = Json();
 
-    Stmt ins("INSERT INTO work (pid, resourceId, transactionId, eidValue, orderJson, state) "
-             "VALUES (?1, ?2, '', ?3, ?4, '')");
-    ins.bind(1, pid).bind(2, item.resource_id).bind(3, eid_value).bind(4, item.order.dump());
+    Stmt ins("INSERT INTO work (pid, resourceId, transactionId, eidValue, orderJson, state, "
+             "createdAt) VALUES (?1, ?2, '', ?3, ?4, '', ?5)");
+    ins.bind(1, pid)
+        .bind(2, item.resource_id)
+        .bind(3, eid_value)
+        .bind(4, item.order.dump())
+        .bind(5, now_seconds());
     ins.step();
     rest_set_status(item.resource_id, "work", Json::array(), "");
 
@@ -500,31 +531,50 @@ bool work_bind(const std::string &pid, const std::string &transaction_id)
 {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
 
-    // Normal case: the work item is found by its PID and the (new)
-    // transactionId is stored. A work item that already carries a DIFFERENT
-    // binding is never overwritten: on a keep-alive connection a stray
-    // notification (e.g. a ProfileInstallationResult delivered as a
-    // pendingNotification) must not steal the correlation of the order the
-    // connection is currently bound to.
+    // A transactionId/eimTransactionId is the stronger correlation key: a
+    // result carrying one belongs to the order that was BUILT with it,
+    // regardless of which connection delivers it (reconnects, NAT rebinds,
+    // interleaved orders on one keep-alive connection). Only when no item
+    // carries this id is the connection's own unbound item bound to it.
     {
-        Stmt stmt("UPDATE work SET transactionId=?1 WHERE pid=?2 AND "
-                  "(transactionId='' OR transactionId=?1)");
-        stmt.bind(1, transaction_id).bind(2, pid);
-        stmt.step();
-        if (sqlite3_changes(g_db) == 1) {
-            LOG_INFO("Work: bound work item to transactionId, Pid=", pid,
+        Stmt find("SELECT pid FROM work WHERE transactionId=?1 AND transactionId != ''");
+        find.bind(1, transaction_id);
+        if (find.step()) {
+            std::string owner = find.column_text(0);
+            if (owner == pid)
+                return true;
+            // Repoint the matched item to this connection. If this
+            // connection still holds a different delivered item, the card
+            // has evidently abandoned it - finish it as stuckOrder first
+            // (one item per connection; pid is the primary key).
+            {
+                Stmt check("SELECT 1 FROM work WHERE pid=?1");
+                check.bind(1, pid);
+                if (check.step())
+                    work_finish(pid, Json::array({Json{{"procedureError", "stuckOrder"}}}),
+                                "");
+            }
+            Stmt stmt("UPDATE work SET pid=?1 WHERE transactionId=?2");
+            stmt.bind(1, pid).bind(2, transaction_id);
+            stmt.step();
+            LOG_INFO("Work: bound work item to PID, Pid=", pid,
                      ", TransactionId=", transaction_id);
             return true;
         }
     }
 
-    // Corner case: the PID is lost (the connection handling this work item
-    // has died). Find the work item by the transactionId and update its PID.
-    Stmt stmt("UPDATE work SET pid=?1 WHERE transactionId=?2 AND transactionId != ''");
-    stmt.bind(1, pid).bind(2, transaction_id);
+    // No item carries this id yet: bind the connection's own item. An item
+    // that already carries a DIFFERENT binding is never overwritten - a
+    // stray notification (e.g. a ProfileInstallationResult delivered as a
+    // pendingNotification) must not steal the correlation of the order the
+    // connection is currently bound to.
+    Stmt stmt("UPDATE work SET transactionId=?1 WHERE pid=?2 AND "
+              "(transactionId='' OR transactionId=?1)");
+    stmt.bind(1, transaction_id).bind(2, pid);
     stmt.step();
     if (sqlite3_changes(g_db) == 1) {
-        LOG_INFO("Work: bound work item to PID, Pid=", pid, ", TransactionId=", transaction_id);
+        LOG_INFO("Work: bound work item to transactionId, Pid=", pid,
+                 ", TransactionId=", transaction_id);
         return true;
     }
 

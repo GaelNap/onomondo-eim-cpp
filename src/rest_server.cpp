@@ -48,6 +48,46 @@ void handle_create(const httplib::Request &req, httplib::Response &res,
         return;
     }
     std::string eid_value = content["eidValue"].get<std::string>();
+
+    // Download-order scope checks at create time (never burn a poll cycle
+    // on an order that cannot complete):
+    //   * contactSmds is descoped - this eIM has no ES11' client and SM-DS
+    //     retrieval is out of scope (see doc/plan, decision M-D8);
+    //   * confirmation-code-protected activation codes are descoped - the
+    //     eIM does not compute hashCc (M-D9). The CC flag is the fifth
+    //     $-separated activation-code field ("1$smdp$matchingId[$oid[$1]]").
+    if (facility == "download" && content["order"].is_object() &&
+        content["order"].contains("download") && content["order"]["download"].is_object()) {
+        const Json &dl = content["order"]["download"];
+        if (dl.contains("contactSmds")) {
+            res.status = 400;
+            res.set_content("{\"status\": \"error\", \"reason\": "
+                            "\"contactSmds (SM-DS) is not supported by this eIM\"}",
+                            "application/json");
+            return;
+        }
+        if (dl.contains("activationCode") && dl["activationCode"].is_string()) {
+            std::string ac = dl["activationCode"].get<std::string>();
+            std::vector<std::string> parts;
+            size_t pos = 0;
+            while (pos <= ac.size()) {
+                size_t next = ac.find('$', pos);
+                if (next == std::string::npos)
+                    next = ac.size();
+                parts.push_back(ac.substr(pos, next - pos));
+                pos = next + 1;
+            }
+            if (parts.size() >= 5 && parts[4] == "1") {
+                res.status = 400;
+                res.set_content("{\"status\": \"error\", \"reason\": "
+                                "\"confirmation-code-protected downloads are not "
+                                "supported by this eIM\"}",
+                                "application/json");
+                return;
+            }
+        }
+    }
+
     std::optional<std::string> resource_id =
         db::rest_create(facility, eid_value, content["order"]);
     if (!resource_id) {

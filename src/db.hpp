@@ -17,6 +17,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "utils.hpp"
+
 namespace eim {
 namespace db {
 
@@ -31,6 +33,7 @@ struct RestRow {
     long timestamp = 0;
     Json outcome;
     std::string debuginfo;
+    std::string order_der; // hex of the operator-submitted order payload DER
 };
 
 struct WorkItem {
@@ -58,6 +61,9 @@ std::optional<std::string> rest_create(const std::string &facility, const std::s
                                        const Json &order);
 // Lookup a REST resource. Returns std::nullopt when absent.
 std::optional<RestRow> rest_lookup(const std::string &resource_id, const std::string &facility);
+
+// Store the operator-submitted order payload DER (hex) for a rest row.
+void rest_set_order_der(const std::string &resource_id, const std::string &order_der_hex);
 // Delete a REST resource. Returns true when deleted, false when absent.
 bool rest_delete(const std::string &resource_id, const std::string &facility);
 // List the resource identifiers of currently present REST resources.
@@ -119,6 +125,11 @@ void pending_package_remove(const std::string &eim_transaction_id);
 
 // Append outcome entries to an existing rest resource (late results).
 bool rest_append_outcome(const std::string &resource_id, const Json &entries);
+
+// Protocol trace: per-order/per-device message history for the live UI.
+void trace_add(const std::string &direction, const std::string &pid, const std::string &kind,
+               const Bytes &der);
+Json trace_query(const std::string &resource_id, const std::string &eid_value, long since_id);
 
 // Whether an order of the given facility is pending (status new or work)
 // for the given EID - used to deduplicate auto-queued refresh orders.

@@ -16,6 +16,7 @@
 #include "db.hpp"
 #include "eim_cfg.hpp"
 #include "logger.hpp"
+#include "op_server.hpp"
 #include "utils.hpp"
 
 namespace eim {
@@ -364,6 +365,10 @@ void handle_info(const httplib::Request &req, httplib::Response &res)
 
 void setup_routes(httplib::Server &server)
 {
+    // The operator ASN.1 channel shares this listener; /op/... is fixed and
+    // never clashes with the facility routes below.
+    op::setup_routes(server);
+
     // Note: the device routes must be registered before the generic
     // /{facility}/... routes, cpp-httplib matches in registration order.
     server.Get("/device/list", handle_device_list);

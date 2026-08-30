@@ -8,6 +8,7 @@
 #include <nlohmann/json.hpp>
 
 #include "config.hpp"
+#include "db.hpp"
 #include "logger.hpp"
 
 namespace eim {
@@ -224,6 +225,11 @@ bool handle_notification(const std::string &base_url, const Bytes &pending_notif
     Json body = {
         {"pendingNotification", base64_encode(pending_notification_tlv)},
     };
+    // Live view: the ES9+ leg is shown as the DER payload, never as the JSON
+    // envelope (the operator does not see JSON; the raw envelope stays in
+    // the debug log of make_req_json).
+    db::trace_add("es9pTx", pid, "HandleNotification -> " + base_url,
+                  pending_notification_tlv);
     auto [status, response] = make_req_json(base_url, "handleNotification", body, pid);
     (void)response;
     // SGP.22 Section 6.3: "A normal notification function execution status

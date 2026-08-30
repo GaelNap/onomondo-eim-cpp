@@ -85,6 +85,9 @@ struct Config {
     // Grace period before a pending work item under a re-polling connection
     // is force-finished as stuckOrder (SGP.32 3.1.1.1 keep-alive polling).
     long work_grace = 60;
+    // Number of protocol trace rows to retain (per-order message history for
+    // the live UI).
+    long trace_keep = 2000;
     long rest_timeout_noshow = 1800;
     long rest_timeout_expired = 86400;
     std::vector<std::string> root_ci_certs;

@@ -45,6 +45,21 @@ std::string request_pid(const httplib::Request &req)
     return req.remote_addr + ":" + std::to_string(req.remote_port);
 }
 
+// Human-readable message name for the trace/live view.
+const char *tag_name_for_trace(uint32_t tag_value)
+{
+    switch (tag_value) {
+    case 0xBF39: return "InitiateAuthentication";
+    case 0xBF3A: return "GetBoundProfilePackage";
+    case 0xBF3B: return "AuthenticateClient";
+    case 0xBF3D: return "HandleNotification";
+    case 0xBF41: return "CancelSession";
+    case 0xBF4F: return "GetEimPackage";
+    case 0xBF50: return "ProvideEimPackageResult";
+    default: return "Message";
+    }
+}
+
 // SGP.32 Section 6.1.1: Any function execution request using ASN.1 binding
 // SHALL be sent to the generic HTTP path 'gsma/rsp2/asn1'.
 void handle_asn1_request(const httplib::Request &req, httplib::Response &res)
@@ -68,6 +83,7 @@ void handle_asn1_request(const httplib::Request &req, httplib::Response &res)
         LOG_INFO("Handling incoming IPAd request, Peer=", pid);
         LOG_DEBUG("Rx ESipa ASN.1, Peer=", pid, ", IpaToEim=", binary_to_hex(body));
 
+        db::trace_add("esipaRx", pid, tag_name_for_trace(request_tlv.tag), body);
         HandlerResult result = handle_asn1(pid, request_tlv);
         if (result.unsupported) {
             res.status = 400;
@@ -75,6 +91,14 @@ void handle_asn1_request(const httplib::Request &req, httplib::Response &res)
             return;
         }
         LOG_DEBUG("Tx ESipa ASN.1, Peer=", pid, ", EimToIpa=", binary_to_hex(result.response));
+        if (!result.response.empty()) {
+            uint32_t tx_tag = 0;
+            try {
+                tx_tag = Tlv::parse_all(result.response).tag;
+            } catch (const std::exception &) {
+            }
+            db::trace_add("esipaTx", pid, tag_name_for_trace(tx_tag), result.response);
+        }
         if (result.no_content && !config().esipa_notification_200) {
             // SGP.22 v2.7 6.3 via SGP.32 6.1: Notification MEP -> 204 with an
             // empty body; no Content-Type on an empty body (SGP.22 6.2).

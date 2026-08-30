@@ -1,0 +1,121 @@
+-- Operator ASN.1 protocol for onomondo-eim (reference-only, never compiled).
+--
+-- The operator channel replaces the JSON REST API: one DER-encoded
+-- EimOperatorRequest per POST /op/asn1 (Content-Type
+-- application/x-onomondo-eimop-asn1), answered by the EimOperatorResponse
+-- alternative with the SAME tag (the ESipa section 6.3.1 pairing style).
+-- Order payloads reuse the SGP.32 v1.2 types VERBATIM: an order IS the DER
+-- the eIM later wraps/signs onto the ESipa wire.
+
+EimOperatorDefinitions DEFINITIONS AUTOMATIC TAGS EXTENSIBILITY IMPLIED ::=
+BEGIN
+
+EimOperatorRequest ::= CHOICE {
+  listOrders     [0] SEQUENCE { facility Facility OPTIONAL },
+  getOrder       [1] SEQUENCE { resourceId UTF8String },
+  createOrder    [2] SEQUENCE {
+    facility  Facility,
+    eidValue  OCTET STRING (SIZE(16)),
+    -- The facility-specific SGP.32 v1.2 payload, as DER:
+    --   psmo:     EuiccPackage (psmoList alternative, tag A0)
+    --   eco:      EuiccPackage (ecoList alternative, tag A1)
+    --   edr:      IpaEuiccDataRequest (tag BF52, without eimTransactionId -
+    --             the eIM generates and appends it at delivery)
+    --   download: ProfileDownloadData wrapped as on the wire (explicit A0)
+    payload   ANY
+  },
+  deleteOrder    [3] SEQUENCE { resourceId UTF8String },
+  listDevices    [4] SEQUENCE { },
+  getDevice      [5] SEQUENCE { eidValue OCTET STRING (SIZE(16)) },
+  setDeviceLabel [6] SEQUENCE { eidValue OCTET STRING (SIZE(16)),
+                                label UTF8String },
+  getInfo        [7] SEQUENCE { },
+  pollEvents     [8] SEQUENCE { sinceId INTEGER,
+                                maxWaitMs INTEGER OPTIONAL },  -- <= 30000
+  getTrace       [9] SEQUENCE { resourceId [0] UTF8String OPTIONAL,
+                                eidValue [1] OCTET STRING OPTIONAL,
+                                sinceId [2] INTEGER OPTIONAL }
+}
+
+EimOperatorResponse ::= CHOICE {
+  listOrders     [0] SEQUENCE OF OrderRecord,
+  getOrder       [1] SEQUENCE { order OrderRecord OPTIONAL }, -- absent: not found
+  createOrder    [2] SEQUENCE { resourceId [0] UTF8String OPTIONAL,
+                                error [1] UTF8String OPTIONAL },
+  deleteOrder    [3] SEQUENCE { deleted BOOLEAN },
+  listDevices    [4] SEQUENCE OF DeviceRecord,
+  getDevice      [5] SEQUENCE { device DeviceRecord OPTIONAL },
+  setDeviceLabel [6] SEQUENCE { ok BOOLEAN },
+  getInfo        [7] EimInfo,
+  pollEvents     [8] SEQUENCE { lastId INTEGER,
+                                gap BOOLEAN,
+                                events SEQUENCE OF Event },
+  getTrace       [9] SEQUENCE OF TraceEntry
+}
+
+Facility ::= UTF8String -- psmo|eco|edr|download|ipaconfig|euicc|custom
+
+OrderRecord ::= SEQUENCE {
+  resourceId  [0] UTF8String,
+  facility    [1] Facility,
+  eidValue    [2] OCTET STRING,
+  status      [3] UTF8String, -- new|work|done
+  timestamp   [4] INTEGER,
+  orderDer    [5] OCTET STRING OPTIONAL, -- the created payload DER
+  resultDer   [6] OCTET STRING OPTIONAL, -- last ESipa message for the order
+  resultSummary [7] OrderResultSummary OPTIONAL
+}
+
+OrderResultSummary ::= SEQUENCE {
+  resultClass ResultClass,
+  detail      UTF8String OPTIONAL
+}
+
+ResultClass ::= INTEGER {
+  pending(0), success(1), partialSuccess(2), failure(3),
+  procedureError(4), timeout(5), aborted(6)
+}
+
+DeviceRecord ::= SEQUENCE {
+  eidValue  [0] OCTET STRING,
+  label     [1] UTF8String OPTIONAL,
+  firstSeen [2] INTEGER,
+  lastSeen  [3] INTEGER,
+  lastEvent [4] UTF8String OPTIONAL,
+  rplmn     [5] OCTET STRING OPTIONAL
+}
+
+EimInfo ::= SEQUENCE {
+  eimId               [0] UTF8String,
+  eimIdType           [1] UTF8String,
+  eimFqdn             [2] UTF8String OPTIONAL,
+  version             [3] UTF8String,
+  eimConfigurationData [4] OCTET STRING, -- DER, for a signed addEim eCO
+  addInitialEimRequest [5] OCTET STRING, -- DER, for ES10b.AddInitialEim (BF57)
+  smdpDefaultAddress  [6] UTF8String OPTIONAL
+}
+
+Event ::= SEQUENCE {
+  id         [0] INTEGER,
+  ts         [1] INTEGER,
+  kind       [2] UTF8String, -- orderState|deviceSeen|esipaRx|esipaTx|es9pTx
+  resourceId [3] UTF8String OPTIONAL,
+  facility   [4] UTF8String OPTIONAL,
+  eidValue   [5] UTF8String OPTIONAL, -- hex
+  status     [6] UTF8String OPTIONAL,
+  name       [7] UTF8String OPTIONAL, -- message name for traffic events
+  der        [8] OCTET STRING OPTIONAL
+}
+
+TraceEntry ::= SEQUENCE {
+  id         [0] INTEGER,
+  ts         [1] INTEGER,
+  direction  [2] UTF8String, -- esipaRx|esipaTx|es9pTx
+  name       [3] UTF8String,
+  pid        [4] UTF8String OPTIONAL,
+  eidValue   [5] UTF8String OPTIONAL, -- hex
+  resourceId [6] UTF8String OPTIONAL,
+  der        [7] OCTET STRING
+}
+
+END

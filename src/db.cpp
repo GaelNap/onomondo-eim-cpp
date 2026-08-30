@@ -16,6 +16,7 @@
 #include <sqlite3.h>
 
 #include "config.hpp"
+#include "event_bus.hpp"
 #include "logger.hpp"
 #include "utils.hpp"
 
@@ -77,6 +78,7 @@ public:
             return false;
         throw std::runtime_error(std::string("sqlite step: ") + sqlite3_errmsg(g_db));
     }
+    sqlite3_stmt *get() { return stmt_; }
     std::string column_text(int idx)
     {
         const unsigned char *text = sqlite3_column_text(stmt_, idx);
@@ -105,11 +107,26 @@ Json parse_json_or(const std::string &text, const Json &fallback)
 bool rest_set_status(const std::string &resource_id, const std::string &status,
                      const Json &outcome, const std::string &debuginfo)
 {
+    std::string facility, eid_value;
+    {
+        Stmt info("SELECT facility, eidValue FROM rest WHERE resourceId=?1");
+        info.bind(1, resource_id);
+        if (info.step()) {
+            facility = info.column_text(0);
+            eid_value = info.column_text(1);
+        }
+    }
     Stmt stmt("UPDATE rest SET status=?1, timestamp=?2, outcome=?3, debuginfo=?4 "
               "WHERE resourceId=?5");
     stmt.bind(1, status).bind(2, now_seconds()).bind(3, outcome.dump()).bind(4, debuginfo).bind(5, resource_id);
     stmt.step();
-    return sqlite3_changes(g_db) == 1;
+    bool changed = sqlite3_changes(g_db) == 1;
+    if (changed)
+        events::publish("orderState", Json{{"resourceId", resource_id},
+                                           {"facility", facility},
+                                           {"eidValue", eid_value},
+                                           {"status", status}});
+    return changed;
 }
 
 // Create a new eUICC master data entry unless it already exists.
@@ -233,7 +250,7 @@ void timer_loop()
 
 // Current schema version, stored in PRAGMA user_version. Bump together
 // with a new case in migrate_schema().
-constexpr int SCHEMA_VERSION = 2;
+constexpr int SCHEMA_VERSION = 4;
 
 static int get_user_version()
 {
@@ -275,6 +292,33 @@ static void migrate_schema()
              " counterValue INTEGER NOT NULL,"
              " resourceId TEXT NOT NULL,"
              " createdAt INTEGER NOT NULL)");
+    }
+    if (version < 3) {
+        // v3 (live demo): the protocol trace - per-order message history
+        // that survives a page refresh (previously only the LAST ESipa
+        // message per order was retained in rest.debuginfo).
+        exec("CREATE TABLE IF NOT EXISTS trace ("
+             " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+             " ts INTEGER NOT NULL,"
+             " direction TEXT NOT NULL," // esipaRx/esipaTx/es9pTx/es9pRx
+             " pid TEXT NOT NULL DEFAULT '',"
+             " eidValue TEXT NOT NULL DEFAULT '',"
+             " resourceId TEXT NOT NULL DEFAULT '',"
+             " kind TEXT NOT NULL DEFAULT '',"
+             " der BLOB)");
+    }
+    if (version < 4) {
+        // v4 (operator ASN.1 channel): the original order payload DER (hex),
+        // so the operator channel can return orders exactly as submitted.
+        bool has_der = false;
+        {
+            Stmt stmt("SELECT COUNT(*) FROM pragma_table_info('rest') "
+                      "WHERE name='orderDer'");
+            if (stmt.step())
+                has_der = stmt.column_long(0) != 0;
+        }
+        if (!has_der)
+            exec("ALTER TABLE rest ADD COLUMN orderDer TEXT NOT NULL DEFAULT ''");
     }
     if (version != SCHEMA_VERSION) {
         exec("PRAGMA user_version = " + std::to_string(SCHEMA_VERSION));
@@ -401,14 +445,18 @@ std::optional<std::string> rest_create(const std::string &facility, const std::s
               "outcome, debuginfo) VALUES (?1, ?2, ?3, ?4, 'new', ?5, '[]', '')");
     stmt.bind(1, resource_id).bind(2, facility).bind(3, eid_value).bind(4, order.dump()).bind(5, now_seconds());
     stmt.step();
+    events::publish("orderState", Json{{"resourceId", resource_id},
+                                       {"facility", facility},
+                                       {"eidValue", eid_value},
+                                       {"status", "new"}});
     return resource_id;
 }
 
 std::optional<RestRow> rest_lookup(const std::string &resource_id, const std::string &facility)
 {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    Stmt stmt("SELECT status, timestamp, eidValue, orderJson, outcome, debuginfo FROM rest "
-              "WHERE resourceId=?1 AND facility=?2");
+    Stmt stmt("SELECT status, timestamp, eidValue, orderJson, outcome, debuginfo, orderDer "
+              "FROM rest WHERE resourceId=?1 AND facility=?2");
     stmt.bind(1, resource_id).bind(2, facility);
     if (!stmt.step())
         return std::nullopt;
@@ -421,7 +469,16 @@ std::optional<RestRow> rest_lookup(const std::string &resource_id, const std::st
     row.order = parse_json_or(stmt.column_text(3), Json());
     row.outcome = parse_json_or(stmt.column_text(4), Json::array());
     row.debuginfo = stmt.column_text(5);
+    row.order_der = stmt.column_text(6);
     return row;
+}
+
+void rest_set_order_der(const std::string &resource_id, const std::string &order_der_hex)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Stmt stmt("UPDATE rest SET orderDer=?1 WHERE resourceId=?2");
+    stmt.bind(1, order_der_hex).bind(2, resource_id);
+    stmt.step();
 }
 
 bool rest_delete(const std::string &resource_id, const std::string &facility)
@@ -821,6 +878,72 @@ bool rest_append_outcome(const std::string &resource_id, const Json &entries)
     return sqlite3_changes(g_db) == 1;
 }
 
+void trace_add(const std::string &direction, const std::string &pid, const std::string &kind,
+               const Bytes &der)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    // Associate the row with the connection's current work item when one
+    // exists (per-order message timeline).
+    std::string resource_id, eid_value;
+    {
+        Stmt work("SELECT resourceId, eidValue FROM work WHERE pid=?1");
+        work.bind(1, pid);
+        if (work.step()) {
+            resource_id = work.column_text(0);
+            eid_value = work.column_text(1);
+        }
+    }
+    {
+        Stmt stmt("INSERT INTO trace (ts, direction, pid, eidValue, resourceId, kind, der) "
+                  "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)");
+        stmt.bind(1, now_seconds()).bind(2, direction).bind(3, pid).bind(4, eid_value)
+            .bind(5, resource_id).bind(6, kind);
+        sqlite3_bind_blob(stmt.get(), 7, der.data(), static_cast<int>(der.size()),
+                          SQLITE_TRANSIENT);
+        stmt.step();
+    }
+    // Bound the table (config trace_keep newest rows survive).
+    Stmt prune("DELETE FROM trace WHERE id <= (SELECT MAX(id) FROM trace) - ?1");
+    prune.bind(1, config().trace_keep);
+    prune.step();
+    events::publish(direction, Json{{"pid", pid},
+                                    {"kind", kind},
+                                    {"der", binary_to_hex(der)}});
+}
+
+Json trace_query(const std::string &resource_id, const std::string &eid_value, long since_id)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    std::string sql = "SELECT id, ts, direction, pid, eidValue, resourceId, kind, der "
+                      "FROM trace WHERE id > ?1";
+    if (!resource_id.empty())
+        sql += " AND resourceId = ?2";
+    else if (!eid_value.empty())
+        sql += " AND eidValue = ?2";
+    sql += " ORDER BY id";
+    Stmt stmt(sql);
+    stmt.bind(1, since_id);
+    if (!resource_id.empty())
+        stmt.bind(2, resource_id);
+    else if (!eid_value.empty())
+        stmt.bind(2, eid_value);
+    Json out = Json::array();
+    while (stmt.step()) {
+        const void *blob = sqlite3_column_blob(stmt.get(), 7);
+        int len = sqlite3_column_bytes(stmt.get(), 7);
+        Bytes der(static_cast<const uint8_t *>(blob), static_cast<const uint8_t *>(blob) + len);
+        out.push_back(Json{{"id", stmt.column_long(0)},
+                           {"ts", stmt.column_long(1)},
+                           {"direction", stmt.column_text(2)},
+                           {"pid", stmt.column_text(3)},
+                           {"eidValue", stmt.column_text(4)},
+                           {"resourceId", stmt.column_text(5)},
+                           {"kind", stmt.column_text(6)},
+                           {"der", binary_to_hex(der)}});
+    }
+    return out;
+}
+
 bool has_pending_order(const std::string &eid_value, const std::string &facility)
 {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
@@ -841,6 +964,7 @@ bool device_known(const std::string &eid_value)
 bool device_touch(const std::string &eid_value, const std::string &event,
                   const std::string &rplmn_hex)
 {
+    events::publish("deviceSeen", Json{{"eidValue", eid_value}, {"event", event}});
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     long now = now_seconds();
     bool created = false;

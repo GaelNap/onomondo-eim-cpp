@@ -15,6 +15,7 @@
 #include "db.hpp"
 #include "esipa_handler.hpp"
 #include "esipa_server.hpp"
+#include "event_bus.hpp"
 #include "esipa_tags.hpp"
 #include "rest_server.hpp"
 
@@ -759,6 +760,172 @@ static void test_direct_download(int esipa_port, int rest_port)
     }
 }
 
+
+// The event bus + trace feed the live UI: order state transitions and every
+// ESipa message must surface as events and per-order trace rows.
+static void test_events_and_trace(int esipa_port, int rest_port)
+{
+    uint64_t before = events::last_id();
+
+    const std::string eid_hex = "89882119900000000000000000000099";
+    httplib::Client rest_client("127.0.0.1", rest_port);
+    httplib::Result created = rest_client.Post(
+        "/psmo/create/",
+        "{\"eidValue\":\"" + eid_hex +
+            "\",\"order\":{\"psmo\":[{\"getRAT\":{}}]}}",
+        "application/json");
+    CHECK(created && created->status == 303);
+    std::string location = created->get_header_value("Location");
+    std::string resource_id = location.substr(std::string("/psmo/lookup/").size());
+
+    bool gap = false;
+    auto batch = events::wait_since(before, 0, gap);
+    bool saw_new = false;
+    for (const auto &event : batch)
+        if (event.kind == "orderState" && event.data["resourceId"] == resource_id &&
+            event.data["status"] == "new")
+            saw_new = true;
+    CHECK(saw_new);
+
+    // Poll once: the ESipa exchange lands in the trace, associated with the
+    // order, and surfaces as esipaRx/esipaTx events.
+    Bytes eid = hex_to_binary(eid_hex);
+    Bytes poll = Tlv::make(tag::GetEimPackageRequest,
+                           std::vector<Tlv>{Tlv::make(tag::APP_ICCID, eid)})
+                     .encode();
+    httplib::Client esipa_client("127.0.0.1", esipa_port);
+    httplib::Headers headers = {{"X-Admin-Protocol", "gsma/rsp/v2.1.0"}};
+    httplib::Result package = esipa_client.Post(
+        "/gsma/rsp2/asn1", headers, std::string(poll.begin(), poll.end()),
+        "application/x-gsma-rsp-asn1");
+    CHECK(package && package->status == 200);
+
+    batch = events::wait_since(before, 0, gap);
+    int esipa_events = 0;
+    for (const auto &event : batch)
+        if (event.kind == "esipaRx" || event.kind == "esipaTx")
+            esipa_events++;
+    CHECK(esipa_events >= 2);
+
+    // Trace rows exist for the device (the GetEimPackage rx precedes the
+    // work item, the tx follows it - eid association applies to the latter).
+    Json rows = db::trace_query("", eid_hex, 0);
+    CHECK(rows.is_array());
+    CHECK(!rows.empty());
+    // and the whole-trace view includes rx and tx rows
+    Json all = db::trace_query("", "", 0);
+    int rx = 0, tx = 0;
+    for (const Json &row : all) {
+        if (row["direction"] == "esipaRx")
+            rx++;
+        if (row["direction"] == "esipaTx")
+            tx++;
+    }
+    CHECK(rx > 0);
+    CHECK(tx > 0);
+}
+
+// The operator ASN.1 channel: one DER verb per POST /op/asn1, response is
+// the same-tag alternative. Exercises createOrder (DER payload -> internal
+// order), getOrder (incl. the stored orderDer), getInfo, pollEvents,
+// getTrace and deleteOrder.
+static void test_op_channel(int rest_port)
+{
+    const char *content_type = "application/x-onomondo-eimop-asn1";
+    httplib::Client client("127.0.0.1", rest_port);
+    auto op_post = [&](const Tlv &request) {
+        Bytes encoded = request.encode();
+        httplib::Result res = client.Post("/op/asn1",
+                                          std::string(encoded.begin(), encoded.end()),
+                                          content_type);
+        CHECK(res && res->status == 200);
+        CHECK(res->get_header_value("Content-Type") == content_type);
+        Bytes body(res->body.begin(), res->body.end());
+        return Tlv::parse_all(body);
+    };
+
+    uint64_t before = events::last_id();
+    const std::string eid_hex = "898821199000000000000000000000aa";
+
+    // createOrder: psmo with a single getRAT, submitted as EuiccPackage DER.
+    Tlv payload = Tlv::make(tag::CTX_C0, std::vector<Tlv>{Tlv::make(tag::CTX_C6, Bytes{})});
+    Tlv create = Tlv::make(tag::CTX_C2,
+                           std::vector<Tlv>{Tlv::make_string(tag::CTX_0, "psmo"),
+                                            Tlv::make(tag::CTX_1, hex_to_binary(eid_hex)),
+                                            payload});
+    Tlv created = op_post(create);
+    CHECK(created.tag == tag::CTX_C2);
+    std::optional<Tlv> rid = created.find(tag::CTX_0);
+    CHECK(rid.has_value());
+    CHECK(!created.find(tag::CTX_1).has_value()); // no error
+    std::string resource_id = rid->as_string();
+
+    // getOrder returns the record with the verbatim order DER.
+    Tlv got = op_post(Tlv::make(
+        tag::CTX_C1, std::vector<Tlv>{Tlv::make_string(tag::CTX_0, resource_id)}));
+    CHECK(got.tag == tag::CTX_C1);
+    std::vector<Tlv> records = got.children();
+    CHECK(records.size() == 1);
+    CHECK(records[0].find(tag::CTX_1)->as_string() == "psmo");
+    CHECK(records[0].find(tag::CTX_3)->as_string() == "new");
+    CHECK(records[0].find(tag::CTX_5)->value == payload.encode());
+
+    // listOrders (unfiltered) includes it.
+    Tlv listed = op_post(Tlv::make(tag::CTX_C0, std::vector<Tlv>{}));
+    bool found = false;
+    for (const Tlv &record : listed.children())
+        if (record.find(tag::CTX_0)->as_string() == resource_id)
+            found = true;
+    CHECK(found);
+
+    // getInfo carries the configured identity and the BF57/eCO DER blobs.
+    Tlv info = op_post(Tlv::make(tag::CTX_C7, std::vector<Tlv>{}));
+    CHECK(info.tag == tag::CTX_C7);
+    CHECK(info.find(tag::CTX_0)->as_string() == config().eim_id);
+    CHECK(info.find(tag::CTX_4).has_value());
+    CHECK(info.find(tag::CTX_5).has_value());
+
+    // pollEvents (no wait): the orderState event for the create is there.
+    Tlv polled = op_post(Tlv::make(
+        tag::CTX_C8,
+        std::vector<Tlv>{Tlv::make_integer(tag::CTX_0, static_cast<int64_t>(before)),
+                         Tlv::make_integer(tag::CTX_1, 0)}));
+    CHECK(polled.tag == tag::CTX_C8);
+    CHECK(polled.find(tag::CTX_1)->value == Bytes{0x00}); // no gap
+    bool saw_order_event = false;
+    for (const Tlv &event : polled.find(tag::CTX_C2)->children()) {
+        std::optional<Tlv> event_rid = event.find(tag::CTX_3);
+        if (event.find(tag::CTX_2)->as_string() == "orderState" && event_rid &&
+            event_rid->as_string() == resource_id)
+            saw_order_event = true;
+    }
+    CHECK(saw_order_event);
+
+    // getTrace: earlier tests produced traffic; the DER records decode.
+    Tlv trace = op_post(Tlv::make(tag::CTX_C9, std::vector<Tlv>{}));
+    CHECK(trace.tag == tag::CTX_C9);
+    CHECK(!trace.children().empty());
+    CHECK(trace.children()[0].find(tag::CTX_7).has_value());
+
+    // Unsupported payload alternatives are rejected with an error.
+    Tlv bad = op_post(Tlv::make(
+        tag::CTX_C2,
+        std::vector<Tlv>{Tlv::make_string(tag::CTX_0, "download"),
+                         Tlv::make(tag::CTX_1, hex_to_binary(eid_hex)),
+                         Tlv::make(tag::CTX_C0, std::vector<Tlv>{Tlv::make(
+                                                    tag::CTX_C2, Bytes{})})}));
+    CHECK(!bad.find(tag::CTX_0).has_value());
+    CHECK(bad.find(tag::CTX_1).has_value()); // contactSmds rejected
+
+    // deleteOrder.
+    Tlv deleted = op_post(Tlv::make(
+        tag::CTX_C3, std::vector<Tlv>{Tlv::make_string(tag::CTX_0, resource_id)}));
+    CHECK(deleted.find(tag::BOOLEAN)->value == Bytes{0xFF});
+    Tlv gone = op_post(Tlv::make(
+        tag::CTX_C1, std::vector<Tlv>{Tlv::make_string(tag::CTX_0, resource_id)}));
+    CHECK(gone.children().empty());
+}
+
 int main()
 {
     Config cfg;
@@ -788,6 +955,8 @@ int main()
     test_psmo_end_to_end(esipa_port, rest_port);
     test_download_flow(esipa_port, rest_port);
     test_direct_download(esipa_port, rest_port);
+    test_events_and_trace(esipa_port, rest_port);
+    test_op_channel(rest_port);
 
     esipa_server.stop();
     rest_server.stop();

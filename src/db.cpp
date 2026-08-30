@@ -677,6 +677,15 @@ bool euicc_param_set(const std::string &eid_value, const std::string &name, cons
     return true;
 }
 
+bool has_pending_order(const std::string &eid_value, const std::string &facility)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Stmt stmt("SELECT 1 FROM rest WHERE eidValue=?1 AND facility=?2 AND "
+              "status IN ('new','work')");
+    stmt.bind(1, eid_value).bind(2, facility);
+    return stmt.step();
+}
+
 bool device_known(const std::string &eid_value)
 {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);

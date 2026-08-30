@@ -37,7 +37,7 @@ static void test_card_initialization()
     Tlv resp1 = Tlv::parse_all(r1.response);
     CHECK_EQ(resp1.tag, tag::GetEimPackageResponse);
     Tlv edr = resp1.get(tag::IpaEuiccDataRequest);
-    CHECK_EQ(binary_to_hex(edr.get(tag::APP_TAG_LIST).value), "BF2288A9A5A6");
+    CHECK_EQ(binary_to_hex(edr.get(tag::APP_TAG_LIST).value), "BF22A888A9A5A6");
     CHECK(db::device_get(eid_hex).has_value());
 
     // the eSIM answers with its card data (euiccInfo2 with firmware version
@@ -72,7 +72,7 @@ static void test_card_initialization()
         tag::ProvideEimPackageResult,
         std::vector<Tlv>{Tlv::make(tag::IpaEuiccDataResponse, std::vector<Tlv>{ipa_euicc_data})});
     esipa::HandlerResult r2 = esipa::handle_asn1("init-pid", data_response);
-    CHECK_EQ(binary_to_hex(r2.response), "BF5000");
+    CHECK_EQ(binary_to_hex(r2.response), "BF50023000");
 
     std::optional<db::DeviceRow> device = db::device_get(eid_hex);
     CHECK(device.has_value());
@@ -255,9 +255,12 @@ static void test_psmo_end_to_end(int esipa_port, int rest_port)
                                       result_data,
                                       Tlv::make(tag::APP_SIGNATURE, hex_to_binary("00")),
                                   });
+    // v1.2 framing (6.3.2.7): optional leading eidValue '5A', then the
+    // chosen EimPackageResult alternative directly under BF50.
     Tlv provide_result = Tlv::make(
         tag::ProvideEimPackageResult,
-        std::vector<Tlv>{Tlv::make(tag::EuiccPackageResult, std::vector<Tlv>{result_signed})});
+        std::vector<Tlv>{Tlv::make(tag::APP_ICCID, eid),
+                         Tlv::make(tag::EuiccPackageResult, std::vector<Tlv>{result_signed})});
     Bytes provide_bytes = provide_result.encode();
     httplib::Result provided = esipa_client.Post(
         "/gsma/rsp2/asn1", headers, std::string(provide_bytes.begin(), provide_bytes.end()),
@@ -266,7 +269,7 @@ static void test_psmo_end_to_end(int esipa_port, int rest_port)
     if (provided) {
         // ProvideEimPackageResultResponse: empty 'BF50' SEQUENCE
         Bytes response_bytes(provided->body.begin(), provided->body.end());
-        CHECK_EQ(binary_to_hex(response_bytes), "BF5000");
+        CHECK_EQ(binary_to_hex(response_bytes), "BF50023000");
     }
 
     // the order is done and carries the result as outcome
@@ -452,7 +455,7 @@ static void test_download_flow(int esipa_port, int rest_port)
 
 // SGP.32 v1.2 6.3.2.6: eimPackageError values for EID validation, and the
 // graceful-degrade rule for unsupported compact messages (never HTTP 500).
-static void test_eid_validation_and_compact_degrade(int esipa_port)
+static void test_eid_validation_and_compact_degrade(int esipa_port, int rest_port)
 {
     httplib::Client client("127.0.0.1", esipa_port);
     httplib::Headers headers = {{"X-Admin-Protocol", "gsma/rsp/v2.1.0"}};
@@ -496,13 +499,65 @@ static void test_eid_validation_and_compact_degrade(int esipa_port)
     set_config(cfg);
 
     // An unsupported compact PendingNotification inside HandleNotificationEsipa
-    // is skipped gracefully: HTTP 200 with the (empty) response, never a 500.
+    // is skipped gracefully: 204 No Content (the Notification MEP status),
+    // never a 500.
     Bytes compact =
         Tlv::make(tag::HandleNotificationEsipa,
                   std::vector<Tlv>{Tlv::make(tag::CTX_C0, hex_to_binary("8001AA"))})
             .encode();
     res = post(compact);
+    CHECK(res && res->status == 204);
+    if (res)
+        CHECK(res->body.empty());
+
+    // v1.2 pendingNotification [0] wrapper: BF3D { A0 { A1 <compact> } } -
+    // the wrapper is unwrapped and the unsupported compact alternative is
+    // skipped gracefully with 204.
+    Bytes wrapped =
+        Tlv::make(tag::HandleNotificationEsipa,
+                  std::vector<Tlv>{Tlv::make(
+                      tag::CTX_C0,
+                      std::vector<Tlv>{Tlv::make(tag::CTX_C1, hex_to_binary("AABB"))})})
+            .encode();
+    res = post(wrapped);
+    CHECK(res && res->status == 204);
+
+    // v1.2 GetEimPackageRequest fields: notifyStateChange [0] +
+    // stateChangeCause [1] + rPLMN [2]. The state change queues at most ONE
+    // eDR refresh order, deduplicated against pending eDRs.
+    const std::string sc_eid_hex = "89882119900000000000000000000077";
+    Bytes sc_eid = hex_to_binary(sc_eid_hex);
+    auto notify_poll = [&]() {
+        Bytes body = Tlv::make(tag::GetEimPackageRequest,
+                               std::vector<Tlv>{
+                                   Tlv::make(tag::APP_ICCID, sc_eid),
+                                   Tlv::make_null(tag::CTX_0),
+                                   Tlv::make_integer(tag::CTX_1, 4), // reset
+                                   Tlv::make(tag::CTX_2, hex_to_binary("02F810")),
+                               })
+                           .encode();
+        return post(body);
+    };
+    res = notify_poll(); // first contact: registers device + card-init orders
     CHECK(res && res->status == 200);
+    res = notify_poll(); // state change with an eDR already pending: no extra
+    CHECK(res && res->status == 200);
+    res = notify_poll();
+    CHECK(res && res->status == 200);
+    // exactly one pending eDR (the card-init one; the refresh was deduped)
+    httplib::Client rest_probe("127.0.0.1", rest_port);
+    httplib::Result edr_list = rest_probe.Get("/edr/list/");
+    CHECK(edr_list && edr_list->status == 200);
+    if (edr_list) {
+        int edr_count = 0;
+        Json list = Json::parse(edr_list->body);
+        for (const Json &entry : list["resourceIdList"]) {
+            httplib::Result lu = rest_probe.Get("/edr/lookup/" + entry.get<std::string>());
+            if (lu && Json::parse(lu->body)["resource"]["eidValue"] == sc_eid_hex)
+                edr_count++;
+        }
+        CHECK_EQ(edr_count, 1);
+    }
 
     // Oversized request body is rejected at the HTTP layer.
     Bytes big(static_cast<size_t>(config().esipa_max_body) + 1024, 0x00);
@@ -535,7 +590,7 @@ int main()
     test_card_initialization();
     test_eim_info_endpoint(esipa_port);
     test_esipa_rejects_missing_protocol(esipa_port);
-    test_eid_validation_and_compact_degrade(esipa_port);
+    test_eid_validation_and_compact_degrade(esipa_port, rest_port);
     test_psmo_end_to_end(esipa_port, rest_port);
     test_download_flow(esipa_port, rest_port);
 

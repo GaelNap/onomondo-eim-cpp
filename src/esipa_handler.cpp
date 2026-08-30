@@ -157,7 +157,11 @@ void capture_ipa_euicc_data(const Tlv &ipa_euicc_data, const std::string &eid_he
             patch["imei"] = decode_bcd_swapped(imei->value);
     }
 
-    if (auto smdp = ipa_euicc_data.find(tag::CTX_0))
+    // defaultSmdpAddress: [1] '81' in v1.2, [0] '80' in v1.0.
+    std::optional<Tlv> smdp = ipa_euicc_data.find(tag::CTX_1);
+    if (!smdp)
+        smdp = ipa_euicc_data.find(tag::CTX_0);
+    if (smdp)
         patch["defaultSmdpAddress"] = smdp->as_string();
     if (auto token = ipa_euicc_data.find(tag::CTX_4))
         patch["associationToken"] = token->as_integer();
@@ -188,10 +192,17 @@ void capture_profiles_from_outcome(const Json &outcome, const std::string &eid_h
 // certificates, plus a listProfileInfo PSMO for the installed profiles.
 // The card picks these up with its next GetEimPackageRequest polls; the
 // results populate the device page of the web UI.
+// eDR tagList for card initialization / refresh: euiccInfo2 (BF22),
+// ipaCapabilities (A8 per SGP.32 v1.2 2.11.1.2 - plus the pre-v1.2 '88'
+// form some cards honor instead; unknown tagList entries are ignored
+// without error, so requesting both is safe), deviceInfo (A9),
+// eumCertificate (A5), euiccCertificate (A6).
+constexpr const char *CARD_INIT_EDR_TAGLIST = "BF22A888A9A5A6";
+
 void create_card_init_orders(const std::string &eid_hex)
 {
     LOG_NOTICE("Device: scheduling card initialization orders, eID=", eid_hex);
-    Json edr_order = Json{{"edr", Json{{"tagList", "BF2288A9A5A6"}}}};
+    Json edr_order = Json{{"edr", Json{{"tagList", CARD_INIT_EDR_TAGLIST}}}};
     db::rest_create("edr", eid_hex, edr_order);
     Json psmo_order =
         Json{{"psmo", Json::array({Json{{"listProfileInfo", Json{{"tagList", "5A9F70919295"}}}}})}};
@@ -507,51 +518,84 @@ void handle_pendingNotification(const std::string &pid, const Tlv &notification,
                "(minimizeEsipaBytes), Tag=", notification.tag, ", Pid=", pid);
 }
 
-// GSMA SGP.32, section 6.3.2.4
+// GSMA SGP.32 v1.2, section 6.3.2.4:
+//   HandleNotificationEsipa ::= [61] CHOICE {
+//     pendingNotification [0] PendingNotification,
+//     provideEimPackageResult [80] ProvideEimPackageResult }
+// The [80] arm is an IMPLICIT re-tag of a type already tagged [80]: the
+// wire is BF3D { BF50 { ... } } - TWO levels, not three. The [0] arm is an
+// EXPLICIT A0 wrapper around the chosen PendingNotification alternative.
 HandlerResult handle_handleNotification(const std::string &pid, const Tlv &request)
 {
-    // HandleNotificationEsipa ::= CHOICE { pendingNotification
-    // SGP32-PendingNotification, provideEimPackageResult
-    // ProvideEimPackageResult }: both alternatives are again CHOICEs, so the
-    // request content directly holds the selected alternative.
     std::vector<Tlv> alternatives = request.children();
     if (alternatives.size() != 1)
         throw HandlerError("malformed handleNotificationEsipa");
     const Tlv &alternative = alternatives[0];
 
+    HandlerResult result;
+    // 6.3.2.4: no response data; the HTTP layer answers 204 No Content.
+    result.no_content = true;
+
+    if (alternative.tag == tag::ProvideEimPackageResult) {
+        // v1.2 provideEimPackageResult arm. The spec forbids
+        // ePRAndNotifications inside this arm; the BF50 handler stays
+        // lenient, we only log the violation.
+        if (alternative.find(tag::SEQUENCE))
+            LOG_NOTICE("ePRAndNotifications inside HandleNotificationEsipa "
+                       "(forbidden by 6.3.2.4), processing leniently, Pid=", pid);
+        handle_provideEimPackageResult(pid, alternative);
+        return result;
+    }
+
+    if (alternative.tag == tag::CTX_C0) {
+        // Either the v1.2 pendingNotification [0] wrapper (single child that
+        // is a PendingNotification alternative) or a v1.0-flat
+        // compactProfileInstallationResult (children A0 + 5F37). The child
+        // structure disambiguates deterministically.
+        std::vector<Tlv> inner;
+        try {
+            inner = alternative.children();
+        } catch (const std::exception &) {
+            inner.clear();
+        }
+        bool v12_wrapper =
+            inner.size() == 1 &&
+            (inner[0].tag == tag::ProfileInstallationResult || inner[0].tag == tag::SEQUENCE ||
+             inner[0].tag == tag::CTX_C0 || inner[0].tag == tag::CTX_C1);
+        if (v12_wrapper) {
+            handle_pendingNotification(pid, inner[0], request.encode());
+        } else {
+            // v1.0-flat compact form: skipped gracefully (see
+            // handle_pendingNotification).
+            handle_pendingNotification(pid, alternative, request.encode());
+        }
+        return result;
+    }
+
+    // v1.0-flat pendingNotification alternatives directly under BF3D. This
+    // leniency is deterministic (v1.2 only ever carries A0 or BF50 here),
+    // so it is always accepted.
     bool is_pending_notification =
         alternative.tag == tag::ProfileInstallationResult ||
-        alternative.tag == tag::CTX_C0 /* compactProfileInstallationResult */ ||
         alternative.tag == tag::CTX_C1 /* compactOtherSignedNotification */ ||
-        // Both otherSignedNotification and ePRAndNotifications are untagged
-        // SEQUENCEs; disambiguate by the first member (NotificationMetadata
-        // 'BF2F' vs. EuiccPackageResult 'BF51').
+        // otherSignedNotification vs (v1.0-flat) ePRAndNotifications: both
+        // untagged SEQUENCEs, disambiguated by the first member
+        // (NotificationMetadata 'BF2F' vs EuiccPackageResult 'BF51').
         (alternative.tag == tag::SEQUENCE &&
          alternative.find(tag::NotificationMetadata).has_value());
 
     if (is_pending_notification) {
         handle_pendingNotification(pid, alternative, request.encode());
     } else {
-        // provideEimPackageResult is directed to the eIM itself, so there
-        // will be no ES9+ request; use the already existing handler.
+        // v1.0-flat provideEimPackageResult content directly under BF3D.
         handle_provideEimPackageResult(pid, request);
     }
-
-    // There is no response defined for this function (see also SGP.32,
-    // section 6.3.2.4), so we send just an empty response (0 bytes of data)
-    HandlerResult result;
     return result;
 }
 
 // GSMA SGP.32, section 6.3.2.6
 HandlerResult handle_getEimPackage(const std::string &pid, const Tlv &request)
 {
-    // TODO: The purpose of the notifyStateChange field in the
-    // getEimPackageRequest is to inform the eIM that some state in the eUICC
-    // has changed and that the eIM (and in particular the REST API user)
-    // should perform an update of its local records (eUICC data request,
-    // listProfileInfo PSMO etc...). This is a feature that this eIM does not
-    // support yet.
     // EID validation (SGP.32 v1.2 6.3.2.6 eimPackageError values): absent ->
     // missingEid(4), wrong size -> invalidEid(3), unknown while
     // auto-registration is off -> eidNotFound(2).
@@ -578,14 +622,48 @@ HandlerResult handle_getEimPackage(const std::string &pid, const Tlv &request)
         return eim_package_error(2); // eidNotFound
     }
 
+    // GetEimPackageRequest v1.2 (6.3.2.6): notifyStateChange [0] NULL,
+    // stateChangeCause [1] INTEGER (new in v1.2), rPLMN [2] (moved from [1]).
+    // v1.0-compat: under esipa_v10_compat a 3-octet [1] is an rPLMN (a
+    // StateChangeCause INTEGER is 1 octet, a PLMN is always 3).
+    std::optional<Tlv> notify_state_change = request.find(tag::CTX_0);
+    std::optional<Tlv> state_change_cause = request.find(tag::CTX_1);
+    std::optional<Tlv> rplmn = request.find(tag::CTX_2);
+    if (config().esipa_v10_compat && !rplmn && state_change_cause &&
+        state_change_cause->value.size() == 3) {
+        rplmn = state_change_cause;
+        state_change_cause = std::nullopt;
+    }
+    // 5.14.5: stateChangeCause is mandatory when notifyStateChange is
+    // present - log a violation, stay lenient.
+    if (notify_state_change && !state_change_cause)
+        LOG_NOTICE("notifyStateChange without stateChangeCause (5.14.5 violation), ",
+                   "EidValue=", eid_hex, ", Pid=", pid);
+
+    std::string event = "GET EIM PACKAGE REQUEST";
+    if (notify_state_change) {
+        event += " (STATE CHANGE";
+        if (state_change_cause)
+            event += ", cause " + std::to_string(state_change_cause->as_integer());
+        event += ")";
+    }
+
     // Track the device activity. When the EID is seen for the very first
     // time, the eUICC is unknown on eIM side: queue the card initialization
     // orders so that this (and the following) GetEimPackageRequest polls
     // collect the card data shown on the device page.
-    std::optional<Tlv> rplmn = request.find(tag::CTX_1);
-    if (db::device_touch(eid_hex, "GET EIM PACKAGE REQUEST",
-                         rplmn ? binary_to_hex(rplmn->value) : ""))
+    bool first_seen = db::device_touch(eid_hex, event, rplmn ? binary_to_hex(rplmn->value) : "");
+    if (first_seen)
         create_card_init_orders(eid_hex);
+
+    // notifyStateChange: the card asks the eIM to refresh its records.
+    // Auto-queue ONE eDR refresh - deduplicated against pending eDRs, so a
+    // card that sets the flag on every poll cannot queue an unbounded
+    // stream of refresh orders.
+    if (notify_state_change && !first_seen && !db::has_pending_order(eid_hex, "edr")) {
+        LOG_NOTICE("Device reports state change, scheduling eDR refresh, eID=", eid_hex);
+        db::rest_create("edr", eid_hex, Json{{"edr", Json{{"tagList", CARD_INIT_EDR_TAGLIST}}}});
+    }
 
     std::optional<db::WorkItem> work = db::work_fetch(eid_hex, pid);
 
@@ -759,10 +837,44 @@ void handle_euiccPackageResult(const std::string &pid, const Tlv &package_result
     db::work_finish(pid, outcome, binary_to_hex(debug_encoded));
 }
 
-// GSMA SGP.32, section 6.3.2.7
+// GSMA SGP.32 v1.2, section 2.11.2.3: ProfileDownloadTriggerResult (BF54)
+// reports the outcome of a DIRECT profile download. Full support (result
+// correlation via eimTransactionId, both arms decoded into the order
+// outcome) lands with the direct-download milestone; until then the order
+// is finished with a distinct error - never an HTTP 500 that would abort
+// the whole exchange.
+void handle_profileDownloadTriggerResult(const std::string &pid, const Tlv &result,
+                                         const Bytes &debug_encoded)
+{
+    std::optional<Tlv> tid = result.find(tag::CTX_2);
+    db::WorkItem work = must_pickup(pid, tid ? binary_to_hex(tid->value) : "");
+    db::device_touch(work.eid_value, "PROFILE DOWNLOAD TRIGGER RESULT");
+    LOG_NOTICE("ProfileDownloadTriggerResult received (direct download support pending), "
+               "Pid=", pid);
+    db::work_finish(pid, procedure_error("profileDownloadTriggerResultUnsupported"),
+                    binary_to_hex(debug_encoded));
+}
+
+// GSMA SGP.32 v1.2, section 6.3.2.7:
+//   ProvideEimPackageResult ::= [80] SEQUENCE {
+//     eidValue [APPLICATION 26] Octet16 OPTIONAL,
+//     eimPackageResult EimPackageResult }
+// where eimPackageResult is an UNTAGGED CHOICE member - the chosen
+// alternative (BF51 / 30 / BF52 / BF54 / A0 error / vendor EA) appears
+// DIRECTLY under BF50; v1.2 adds no extra nesting level. A v1.2 message
+// carrying a bare euiccPackageResult without eidValue is byte-identical to
+// the v1.0 encoding, so dialect handling is per-arm, not per-message.
 HandlerResult handle_provideEimPackageResult(const std::string &pid, const Tlv &request)
 {
     std::vector<Tlv> alternatives = request.children();
+    // v1.2: consume an optional leading eidValue (also a work-item recovery
+    // key next to pid/transactionId).
+    std::string eid_hint;
+    if (!alternatives.empty() && alternatives[0].tag == tag::APP_ICCID) {
+        eid_hint = binary_to_hex(alternatives[0].value);
+        db::device_touch(eid_hint, "PROVIDE EIM PACKAGE RESULT");
+        alternatives.erase(alternatives.begin());
+    }
     if (alternatives.size() != 1)
         throw HandlerError("malformed provideEimPackageResult");
     const Tlv &alternative = alternatives[0];
@@ -773,28 +885,41 @@ HandlerResult handle_provideEimPackageResult(const std::string &pid, const Tlv &
         // Handle the euiccPackageResult first,
         Tlv package_result = alternative.get(tag::EuiccPackageResult);
         handle_euiccPackageResult(pid, package_result, request.encode());
-        // then forward the notifications in the included notification list.
-        // notificationList [43] SGP32-RetrieveNotificationsListResponse is an
-        // explicitly tagged CHOICE: [A0] notificationList, [81]
-        // notificationsListResultError, [A2] euiccPackageResultList, [A3]
-        // notificationAndEprList.
-        Tlv notifications = alternative.get(tag::RetrieveNotificationsListResponse);
-        std::vector<Tlv> list_alternatives = notifications.children();
-        if (list_alternatives.size() == 1 && list_alternatives[0].tag == tag::CTX_C0) {
-            for (const Tlv &notification : list_alternatives[0].children())
+        // then forward the notifications. v1.2 (the 30 arm's second child):
+        // notificationList [0] 'A0' = PendingNotificationList directly.
+        // v1.0: notificationList [43] 'BF2B' RetrieveNotificationsListResponse
+        // (an explicitly tagged CHOICE). The second child disambiguates the
+        // two dialects deterministically.
+        if (std::optional<Tlv> v12_list = alternative.find(tag::CTX_C0)) {
+            for (const Tlv &notification : v12_list->children())
                 handle_pendingNotification(pid, notification, request.encode());
-        } else if (list_alternatives.size() == 1 && list_alternatives[0].tag == tag::CTX_1) {
-            LOG_NOTICE("Ipad is reporting a problem to retrieve notifications, ",
-                       "NotificationsListResultError=", list_alternatives[0].as_integer(),
-                       ", Pid=", pid);
+        } else if (std::optional<Tlv> v10_list =
+                       alternative.find(tag::RetrieveNotificationsListResponse)) {
+            std::vector<Tlv> list_alternatives = v10_list->children();
+            if (list_alternatives.size() == 1 && list_alternatives[0].tag == tag::CTX_C0) {
+                for (const Tlv &notification : list_alternatives[0].children())
+                    handle_pendingNotification(pid, notification, request.encode());
+            } else if (list_alternatives.size() == 1 && list_alternatives[0].tag == tag::CTX_1) {
+                LOG_NOTICE("Ipad is reporting a problem to retrieve notifications, ",
+                           "NotificationsListResultError=", list_alternatives[0].as_integer(),
+                           ", Pid=", pid);
+            } else {
+                LOG_NOTICE("RetrieveNotificationsListResponse with unhandled object, Pid=", pid);
+            }
         } else {
-            // TODO: The RetrieveNotificationsListResponse may also contain
-            // other objects, in particular euiccPackageResultList and
-            // notificationAndEprList. The spec is a bit unclear on how
-            // exactly and when those data objects shall be used, so we
-            // ignore them for now and display a notice in the log
-            LOG_NOTICE("RetrieveNotificationsListResponse with unhandled object, Pid=", pid);
+            LOG_NOTICE("ePRAndNotifications without notification list, Pid=", pid);
         }
+    } else if (alternative.tag == tag::CTX_C0 /* eimPackageResultResponseError (v1.2) */) {
+        // EimPackageResultResponseError ::= SEQUENCE {
+        //   eimTransactionId [0] TransactionId OPTIONAL, code INTEGER }
+        std::optional<Tlv> tid = alternative.find(tag::CTX_0);
+        std::optional<Tlv> code = alternative.find(tag::INTEGER);
+        db::WorkItem work = must_pickup(pid, tid ? binary_to_hex(tid->value) : "");
+        Json outcome = Json::array(
+            {Json{{"eimPackageError",
+                   rest_utils::eim_package_error(code ? code->as_integer() : 127)}}});
+        if (!db::work_finish(pid, outcome, binary_to_hex(request.encode())))
+            throw HandlerError("cannot finish work item");
     } else if (alternative.tag == tag::IpaEuiccDataResponse) {
         // drive-by store the eUICC public key so that we can use it later to
         // sign PSMOs or eCOs
@@ -817,6 +942,23 @@ HandlerResult handle_provideEimPackageResult(const std::string &pid, const Tlv &
             }
             // capture the card data shown on the device page
             capture_ipa_euicc_data(data_alternative, work.eid_value);
+
+            // v1.2 IpaEuiccData: notificationsList [0] 'A0' is a
+            // PendingNotificationList - forward each entry so notifications
+            // fetched via eDR actually reach their Notification Receivers.
+            if (auto notifications = data_alternative.find(tag::CTX_C0)) {
+                for (const Tlv &notification : notifications->children())
+                    handle_pendingNotification(pid, notification, request.encode());
+            }
+            // euiccPackageResultList [2] 'A2': orphan EuiccPackageResults.
+            // Matching them to their orders needs the persistent
+            // pending-package registry (result-bookkeeping milestone); until
+            // then their presence is logged.
+            if (auto epr_list = data_alternative.find(tag::CTX_C2)) {
+                LOG_NOTICE("IpaEuiccData carries euiccPackageResultList (",
+                           epr_list->children().size(),
+                           " entries) - orphan EPR matching pending, Pid=", pid);
+            }
         }
         Json outcome = rest_utils::ipaEuiccDataResponse_to_outcome(data_alternative);
         db::work_finish(pid, outcome, binary_to_hex(request.encode()));
@@ -832,12 +974,8 @@ HandlerResult handle_provideEimPackageResult(const std::string &pid, const Tlv &
         if (!db::work_finish(pid, outcome, binary_to_hex(request.encode())))
             throw HandlerError("cannot finish work item");
     } else if (alternative.tag == tag::ProfileDownloadTriggerResult) {
-        // The profileDownloadTriggerResult is sent by the IPAd in case a
-        // profile was downloaded directly from an RSP server, bypassing the
-        // eIM (see also SGP.32, section 3.2.3.1). This is a feature that
-        // this eIM does not support.
-        throw HandlerError("unsupported message type \"profileDownloadTriggerResult\"");
-    } else if (alternative.tag == tag::INTEGER /* eimPackageError */) {
+        handle_profileDownloadTriggerResult(pid, alternative, request.encode());
+    } else if (alternative.tag == tag::INTEGER /* eimPackageError (v1.0) */) {
         Json outcome = Json::array(
             {Json{{"eimPackageError", rest_utils::eim_package_error(alternative.as_integer())}}});
         if (!db::work_finish(pid, outcome, binary_to_hex(request.encode())))
@@ -846,11 +984,16 @@ HandlerResult handle_provideEimPackageResult(const std::string &pid, const Tlv &
         throw HandlerError("malformed provideEimPackageResult");
     }
 
-    // ProvideEimPackageResultResponse ::= [80] SEQUENCE {
-    //   eimAcknowledgements [83] EimAcknowledgements OPTIONAL }
+    // ProvideEimPackageResultResponse ::= [80] CHOICE {
+    //   eimAcknowledgements [83], emptyResponse SEQUENCE {},
+    //   provideEimPackageResultError INTEGER } (v1.2 6.3.2.7).
+    // Until acknowledgements are implemented, answer emptyResponse
+    // 'BF50 30 00' - today's empty-content BF50 is not a valid alternative.
     HandlerResult result;
     result.response =
-        Tlv::make(tag::ProvideEimPackageResultResponse, std::vector<Tlv>{}).encode();
+        Tlv::make(tag::ProvideEimPackageResultResponse,
+                  std::vector<Tlv>{Tlv::make(tag::SEQUENCE, std::vector<Tlv>{})})
+            .encode();
     return result;
 }
 

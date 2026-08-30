@@ -57,6 +57,11 @@ void handle_asn1_request(const httplib::Request &req, httplib::Response &res)
     }
 
     std::string pid = request_pid(req);
+    // SGP.32 6.1: the client SHALL send a User-Agent of gsma-rsp-ipad or
+    // gsma-rsp-ipae; log it (server behavior on violation is unspecified).
+    std::string user_agent = req.get_header_value("User-Agent");
+    if (!user_agent.empty())
+        LOG_INFO("ESipa request User-Agent: ", user_agent, ", Peer=", pid);
     try {
         Bytes body(req.body.begin(), req.body.end());
         Tlv request_tlv = Tlv::parse_all(body);
@@ -70,6 +75,12 @@ void handle_asn1_request(const httplib::Request &req, httplib::Response &res)
             return;
         }
         LOG_DEBUG("Tx ESipa ASN.1, Peer=", pid, ", EimToIpa=", binary_to_hex(result.response));
+        if (result.no_content && !config().esipa_notification_200) {
+            // SGP.22 v2.7 6.3 via SGP.32 6.1: Notification MEP -> 204 with an
+            // empty body; no Content-Type on an empty body (SGP.22 6.2).
+            res.status = 204;
+            return;
+        }
         res.status = 200;
         res.set_content(std::string(result.response.begin(), result.response.end()),
                         CONTENT_TYPE_ASN1);
@@ -116,9 +127,15 @@ void setup_routes(httplib::Server &server)
         [](const httplib::Request &req, httplib::Response &res) {
             if (req.method == "POST" &&
                 req.get_header_value("x-admin-protocol") != ADMIN_PROTOCOL) {
-                res.status = 400;
-                res.set_content("Unsupported x-admin-protocol", "text/plain");
-                return httplib::Server::HandlerResponse::Handled;
+                if (config().admin_protocol_strict) {
+                    res.status = 400;
+                    res.set_content("Unsupported x-admin-protocol", "text/plain");
+                    return httplib::Server::HandlerResponse::Handled;
+                }
+                // Lenient mode (future-proofing towards v1.3 semantics):
+                // accept and log; the response still echoes the pinned value.
+                LOG_INFO("Accepting non-standard X-Admin-Protocol '",
+                         req.get_header_value("x-admin-protocol"), "'");
             }
             return httplib::Server::HandlerResponse::Unhandled;
         });

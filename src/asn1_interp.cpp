@@ -658,19 +658,47 @@ const TypeSpec T_IpaConfigResult{"IpaConfigResult", Kind::Choice, FIELDS(F_IpaCo
 
 const FieldSpec F_EPRAndNotifications[] = {
     {0xBF51, "euiccPackageResult", &T_EuiccPackageResult},
-    {0xBF2B, "notificationList", &T_RetrieveNotificationsListResponse},
+    {0xA0, "notificationList", &T_PendingNotificationList},
+    {0xBF2B, "notificationList (v1.0)", &T_RetrieveNotificationsListResponse},
 };
 const TypeSpec T_EPRAndNotifications{"ePRAndNotifications", Kind::Sequence,
                                      FIELDS(F_EPRAndNotifications)};
 
+// -- StateChangeCause (SGP.32 v1.2, section 6.3.2.6) --
+
+const NamedValue V_StateChangeCause[] = {
+    {0, "otherEim"},        {1, "fallback"},  {2, "emergencyProfile"},
+    {3, "local"},           {4, "reset"},     {5, "immediateEnableProfile"},
+    {6, "deviceChange"},    {127, "undefined"},
+};
+const TypeSpec T_StateChangeCause{"StateChangeCause", Kind::Integer, nullptr, 0, nullptr,
+                                  V_StateChangeCause,
+                                  sizeof(V_StateChangeCause) / sizeof(V_StateChangeCause[0])};
+
+// -- EimPackageResultResponseError (v1.2, part of ProvideEimPackageResult) --
+
+const FieldSpec F_EimPackageResultResponseError[] = {
+    {0x80, "eimTransactionId", &T_TransactionId},
+    {0x02, "eimPackageResultErrorCode", &T_EimPackageError},
+};
+const TypeSpec T_EimPackageResultResponseError{"EimPackageResultResponseError", Kind::Sequence,
+                                               FIELDS(F_EimPackageResultResponseError)};
+
 // -- ProvideEimPackageResult ('BF50') --
+//
+// v1.2 (6.3.2.7): [80] SEQUENCE { eidValue '5A' OPTIONAL, eimPackageResult
+// <untagged CHOICE> } - the chosen alternative appears DIRECTLY under BF50
+// (no extra nesting level); a bare euiccPackageResult without eidValue is
+// byte-identical to the v1.0 encoding.
 
 const FieldSpec F_ProvideEimPackageResult[] = {
+    {0x5A, "eidValue", &T_Octet},
     {0xBF51, "euiccPackageResult", &T_EuiccPackageResult},
     {0x30, "ePRAndNotifications", &T_EPRAndNotifications},
     {0xBF52, "ipaEuiccDataResponse", &T_IpaEuiccDataResponse},
     {0xBF54, "profileDownloadTriggerResult", &T_ProfileDownloadTriggerResult},
-    {0x02, "eimPackageError", &T_EimPackageError},
+    {0xA0, "eimPackageResultResponseError", &T_EimPackageResultResponseError},
+    {0x02, "eimPackageError (v1.0)", &T_EimPackageError},
     {0xEA, "ipaConfigResult", &T_IpaConfigResult},
 };
 const TypeSpec T_ProvideEimPackageResult{"ProvideEimPackageResult", Kind::Choice,
@@ -678,19 +706,33 @@ const TypeSpec T_ProvideEimPackageResult{"ProvideEimPackageResult", Kind::Choice
 
 // -- HandleNotificationEsipa ('BF3D') --
 
-const FieldSpec F_HandleNotificationEsipa[] = {
-    // pendingNotification alternatives
+// The v1.2 pendingNotification [0] arm is an EXPLICIT A0 wrapper around the
+// chosen PendingNotification alternative.
+const FieldSpec F_PendingNotificationWrapper[] = {
     {0xBF37, "profileInstallationResult", &T_ProfileInstallationResult},
     {0x30, "otherSignedNotification", &T_OtherSignedNotification},
     {0xA0, "compactProfileInstallationResult", &T_Any},
     {0xA1, "compactOtherSignedNotification", &T_Any},
-    // provideEimPackageResult alternatives
-    {0xBF51, "euiccPackageResult", &T_EuiccPackageResult},
-    {0x30, "ePRAndNotifications", &T_EPRAndNotifications},
-    {0xBF52, "ipaEuiccDataResponse", &T_IpaEuiccDataResponse},
-    {0xBF54, "profileDownloadTriggerResult", &T_ProfileDownloadTriggerResult},
-    {0x02, "eimPackageError", &T_EimPackageError},
-    {0xEA, "ipaConfigResult", &T_IpaConfigResult},
+};
+const TypeSpec T_PendingNotificationWrapper{"PendingNotification", Kind::Choice,
+                                            FIELDS(F_PendingNotificationWrapper)};
+
+const FieldSpec F_HandleNotificationEsipa[] = {
+    // v1.2 (6.3.2.4): BF3D { A0 { <PendingNotification> } } or
+    // BF3D { BF50 { ... } } - the [80] arm is an implicit re-tag of a type
+    // already tagged [80], so the wire is two levels, not three.
+    {0xA0, "pendingNotification", &T_PendingNotificationWrapper},
+    {0xBF50, "provideEimPackageResult", &T_ProvideEimPackageResult},
+    // v1.0-flat alternatives (deterministic leniency)
+    {0xBF37, "profileInstallationResult (v1.0)", &T_ProfileInstallationResult},
+    {0x30, "otherSignedNotification (v1.0)", &T_OtherSignedNotification},
+    {0xA1, "compactOtherSignedNotification (v1.0)", &T_Any},
+    {0xBF51, "euiccPackageResult (v1.0)", &T_EuiccPackageResult},
+    {0x30, "ePRAndNotifications (v1.0)", &T_EPRAndNotifications},
+    {0xBF52, "ipaEuiccDataResponse (v1.0)", &T_IpaEuiccDataResponse},
+    {0xBF54, "profileDownloadTriggerResult (v1.0)", &T_ProfileDownloadTriggerResult},
+    {0x02, "eimPackageError (v1.0)", &T_EimPackageError},
+    {0xEA, "ipaConfigResult (v1.0)", &T_IpaConfigResult},
 };
 const TypeSpec T_HandleNotificationEsipa{"HandleNotificationEsipa", Kind::Choice,
                                          FIELDS(F_HandleNotificationEsipa)};
@@ -700,7 +742,10 @@ const TypeSpec T_HandleNotificationEsipa{"HandleNotificationEsipa", Kind::Choice
 const FieldSpec F_GetEimPackageRequest[] = {
     {0x5A, "eidValue", &T_Octet},
     {0x80, "notifyStateChange", &T_Null},
-    {0x81, "rPLMN", &T_Octet},
+    // v1.2: [1] is stateChangeCause and rPLMN moved to [2]; a 3-octet [1]
+    // from a v1.0 card is really an rPLMN.
+    {0x81, "stateChangeCause", &T_StateChangeCause},
+    {0x82, "rPLMN", &T_Octet},
 };
 const TypeSpec T_GetEimPackageRequest{"GetEimPackageRequest", Kind::Sequence,
                                       FIELDS(F_GetEimPackageRequest)};

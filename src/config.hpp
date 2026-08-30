@@ -62,6 +62,17 @@ struct Config {
     // (BoundProfilePackages) flow eIM->IPA and through Tlv::parse, which
     // must stay uncapped.
     long esipa_max_body = 256 * 1024;
+    // Tolerate SGP.32 v1.0-hybrid framing where disambiguation from v1.2 is
+    // deterministic (set from the live-card dialect matrix). Encoders always
+    // emit v1.2.
+    bool esipa_v10_compat = false;
+    // Fallback: answer ESipa HandleNotification with HTTP 200 instead of the
+    // spec-required 204 No Content, in case the IPA rejects 204.
+    bool esipa_notification_200 = false;
+    // Enforce the exact X-Admin-Protocol value (gsma/rsp/v2.1.0) on every
+    // POST. When false, other values are accepted and logged; the response
+    // always echoes the pinned value.
+    bool admin_protocol_strict = true;
     bool es9p_ssl_disable = false;
     std::string eim_cert = "config/sample_eim_cert_nist.crt";
     std::string eim_key = "config/sample_eim_cert_nist.key";

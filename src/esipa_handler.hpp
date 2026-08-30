@@ -22,6 +22,9 @@ struct HandlerResult {
     // Encoded EsipaMessageFromEimToIpa. May be empty: some ESipa functions
     // (handleNotificationEsipa) have no response data.
     Bytes response;
+    // SGP.22 v2.7 6.3 (via SGP.32 6.1): the Notification MEP SHALL be
+    // answered with HTTP 204 No Content and an empty body.
+    bool no_content = false;
 };
 
 // Internal error while handling a request; the HTTP layer turns this into a

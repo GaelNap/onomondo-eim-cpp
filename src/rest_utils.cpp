@@ -1392,8 +1392,11 @@ Json ipaEuiccDataResponse_to_outcome(const Tlv &response_alt)
         // [32], euiccInfo2 [34], rootSmdsAddress [3], associationToken [4],
         // eumCertificate [5], euiccCertificate [6], ipaCapabilities [8],
         // deviceInfo [9], notificationsList [43] }
-        if (auto smdp = response_alt.find(tag::CTX_0))
+        // defaultSmdpAddress: [1] '81' in v1.2, [0] '80' in v1.0.
+        if (auto smdp = response_alt.find(tag::CTX_1))
             data["defaultSmdpAddress"] = smdp->as_string();
+        else if (auto smdp_v10 = response_alt.find(tag::CTX_0))
+            data["defaultSmdpAddress"] = smdp_v10->as_string();
         if (auto info1 = response_alt.find(tag::EUICCInfo1))
             data["euiccInfo1"] = binary_to_hex(info1->encode());
         if (auto info2 = response_alt.find(tag::EUICCInfo2))
@@ -1411,20 +1414,42 @@ Json ipaEuiccDataResponse_to_outcome(const Tlv &response_alt)
         if (auto euicc_cert = response_alt.find(tag::CTX_C6))
             data["euiccCertificate"] =
                 binary_to_hex(Tlv(tag::SEQUENCE, euicc_cert->value).encode());
-        if (auto ipa_caps = response_alt.find(tag::CTX_C8))
+        // ipaCapabilities: 'A8' per 2.11.1.2; some cards answer the pre-v1.2
+        // primitive '88' form - accept both (mirrors capture_ipa_euicc_data).
+        std::optional<Tlv> ipa_caps = response_alt.find(tag::CTX_C8);
+        if (!ipa_caps)
+            ipa_caps = response_alt.find(tag::CTX_8);
+        if (ipa_caps)
             data["ipaCapabilities"] = binary_to_hex(Tlv(tag::SEQUENCE, ipa_caps->value).encode());
         if (auto device_info = response_alt.find(tag::CTX_C9))
             data["deviceInfo"] = binary_to_hex(Tlv(tag::SEQUENCE, device_info->value).encode());
-        // notificationsList [43] is an explicitly tagged CHOICE; the hex
-        // output carries the encoding of the chosen alternative.
-        if (auto notifications = response_alt.find(tag::RetrieveNotificationsListResponse))
+        // notificationsList: v1.2 [0] 'A0' PendingNotificationList; v1.0
+        // [43] 'BF2B' RetrieveNotificationsListResponse (the hex output
+        // carries the list/alternative encoding).
+        if (auto notifications = response_alt.find(tag::CTX_C0))
             data["notificationsList"] = binary_to_hex(notifications->value);
+        else if (auto notifications_v10 =
+                     response_alt.find(tag::RetrieveNotificationsListResponse))
+            data["notificationsList"] = binary_to_hex(notifications_v10->value);
+        if (auto tid = response_alt.find(tag::CTX_7))
+            data["eimTransactionId"] = binary_to_hex(tid->value);
         return Json::array(
             {Json{{"euiccDataResult", Json{{"edrResult", "ok"}, {"euiccData", data}}}}});
     }
-    if (response_alt.tag == tag::CTX_1 /* ipaEuiccDataError */) {
+    if (response_alt.tag == tag::CTX_C1 /* ipaEuiccDataResponseError (v1.2) */) {
+        // SEQUENCE { eimTransactionId [0] OPTIONAL, ipaEuiccDataErrorCode }
+        std::optional<Tlv> code = response_alt.find(tag::INTEGER);
+        Json error = named_integer(code ? code->as_integer() : 127,
+                                   {{1, "incorrectTagList"},
+                                    {5, "euiccCiPKIdNotFound"},
+                                    {104, "ecallActive"},
+                                    {127, "undefinedError"}});
+        return Json::array({Json{{"euiccDataResult", Json{{"edrResult", error}}}}});
+    }
+    if (response_alt.tag == tag::CTX_1 /* ipaEuiccDataError (v1.0, permanent leniency) */) {
         Json error = named_integer(response_alt.as_integer(), {{1, "incorrectTagList"},
                                                                {5, "euiccCiPKIdNotFound"},
+                                                               {104, "ecallActive"},
                                                                {127, "undefinedError"}});
         return Json::array({Json{{"euiccDataResult", Json{{"edrResult", error}}}}});
     }

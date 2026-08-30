@@ -104,6 +104,10 @@ struct DeviceRow {
 // Record ESipa activity of an eUICC: updates lastSeen/lastEvent (and the
 // rPLMN when given) and creates the device entry when the EID is seen for
 // the very first time. Returns true when the device was newly created.
+// Whether an order of the given facility is pending (status new or work)
+// for the given EID - used to deduplicate auto-queued refresh orders.
+bool has_pending_order(const std::string &eid_value, const std::string &facility);
+
 // Whether the given EID already exists in the device table.
 bool device_known(const std::string &eid_value);
 

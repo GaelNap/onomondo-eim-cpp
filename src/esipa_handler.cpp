@@ -204,8 +204,12 @@ void create_card_init_orders(const std::string &eid_hex)
     LOG_NOTICE("Device: scheduling card initialization orders, eID=", eid_hex);
     Json edr_order = Json{{"edr", Json{{"tagList", CARD_INIT_EDR_TAGLIST}}}};
     db::rest_create("edr", eid_hex, edr_order);
-    Json psmo_order =
-        Json{{"psmo", Json::array({Json{{"listProfileInfo", Json{{"tagList", "5A9F70919295"}}}}})}};
+    // listProfileInfo tagList: iccid, state, spn, name, class + the v1.2
+    // fallback/ecall flags (fallbackAttribute 9F26, fallbackAllowed 9F67,
+    // ecallIndication 9F7B) so the device page can show them.
+    Json psmo_order = Json{
+        {"psmo", Json::array({Json{
+                     {"listProfileInfo", Json{{"tagList", "5A9F709192959F269F679F7B"}}}}})}};
     db::rest_create("psmo", eid_hex, psmo_order);
 }
 
@@ -781,10 +785,20 @@ HandlerResult handle_getEimPackage(const std::string &pid, const Tlv &request)
         } else if (work->facility == "edr") {
             std::optional<Tlv> data_request =
                 rest_utils::edr_order_to_ipaEuiccDataRequest(work->order);
-            if (!data_request)
+            if (!data_request) {
                 response_alternative = package_error("badEdr");
-            else
-                response_alternative = *data_request;
+            } else {
+                // Append eimTransactionId [3] '83' (v1.2) and bind it so the
+                // IpaEuiccDataResponse can be correlated across reconnects.
+                Bytes eim_transaction_id = random_bytes(16);
+                std::string tid_hex = binary_to_hex(eim_transaction_id);
+                db::work_bind(pid, tid_hex);
+                db::pending_package_add(tid_hex, eid_hex, 0, work->resource_id);
+                Bytes value = data_request->value;
+                Bytes tid_tlv = Tlv::make(tag::CTX_3, eim_transaction_id).encode();
+                value.insert(value.end(), tid_tlv.begin(), tid_tlv.end());
+                response_alternative = Tlv(tag::IpaEuiccDataRequest, value);
+            }
         } else if (work->facility == "ipaconfig") {
             // custom IPAe applet configuration (see the ipaConfigRequest
             // alternative of the GetEimPackageResponse in
@@ -1082,8 +1096,18 @@ HandlerResult handle_provideEimPackageResult(const std::string &pid, const Tlv &
             throw HandlerError("cannot finish work item");
     } else if (alternative.tag == tag::IpaEuiccDataResponse) {
         // drive-by store the eUICC public key so that we can use it later to
-        // sign PSMOs or eCOs
-        db::WorkItem work = must_pickup(pid, "");
+        // sign PSMOs or eCOs. Correlate by the echoed eimTransactionId when
+        // present ('87' in the data arm, '80' in the v1.2 error arm) - pid
+        // alone breaks across reconnects.
+        std::string tid_hex;
+        if (std::optional<Tlv> data_arm = alternative.find(tag::CTX_C0)) {
+            if (auto tid = data_arm->find(tag::CTX_7))
+                tid_hex = binary_to_hex(tid->value);
+        } else if (std::optional<Tlv> error_arm = alternative.find(tag::CTX_C1)) {
+            if (auto tid = error_arm->find(tag::CTX_0))
+                tid_hex = binary_to_hex(tid->value);
+        }
+        db::WorkItem work = must_pickup(pid, tid_hex);
         db::device_touch(work.eid_value, "EUICC DATA RESPONSE");
         std::vector<Tlv> data_alternatives = alternative.children();
         if (data_alternatives.size() != 1)

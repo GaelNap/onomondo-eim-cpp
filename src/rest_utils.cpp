@@ -136,6 +136,45 @@ std::optional<Tlv> psmo_to_asn_unsetFallbackAttribute(const Json &psmo)
     return Tlv::make(tag::CTX_C9, std::vector<Tlv>{});
 }
 
+std::optional<Tlv> psmo_to_asn_configureAutoEnable(const Json &psmo);
+
+// setDefaultDpAddress [101] SetDefaultDpAddressRequest ::= 'BF65' SEQUENCE {
+// defaultDpAddress [0] UTF8String } (automatic tag; empty string clears the
+// default). Cross-checked DER: BF65 { 80 <utf8> }.
+std::optional<Tlv> psmo_to_asn_setDefaultDpAddress(const Json &psmo)
+{
+    if (!psmo.is_object() || !psmo.contains("defaultDpAddress") ||
+        !psmo["defaultDpAddress"].is_string()) {
+        LOG_ERROR("REST: order with bad setDefaultDpAddress PSMO: ", psmo.dump());
+        return std::nullopt;
+    }
+    return Tlv::make(tag::SetDefaultDpAddressRequest,
+                     std::vector<Tlv>{Tlv::make_string(
+                         tag::CTX_0, psmo["defaultDpAddress"].get<std::string>())});
+}
+
+// v1.2 rename of configureAutoEnable: same tags ([7] / [0][1][2]), new field
+// names (immediateEnableFlag/defaultSmdpOid/defaultSmdpAddress). The legacy
+// configureAutoEnable/autoEnableFlag dialect stays accepted as input until
+// the operator surface is fully DER-native.
+std::optional<Tlv> psmo_to_asn_configureImmediateEnable(const Json &psmo)
+{
+    Json normalized = psmo;
+    if (normalized.is_object() && normalized.contains("immediateEnableFlag")) {
+        normalized["autoEnableFlag"] = normalized["immediateEnableFlag"];
+        normalized.erase("immediateEnableFlag");
+    }
+    if (normalized.is_object() && normalized.contains("defaultSmdpOid")) {
+        normalized["smdpOid"] = normalized["defaultSmdpOid"];
+        normalized.erase("defaultSmdpOid");
+    }
+    if (normalized.is_object() && normalized.contains("defaultSmdpAddress")) {
+        normalized["smdpAddress"] = normalized["defaultSmdpAddress"];
+        normalized.erase("defaultSmdpAddress");
+    }
+    return psmo_to_asn_configureAutoEnable(normalized);
+}
+
 std::optional<Tlv> psmo_to_asn_configureAutoEnable(const Json &psmo)
 {
     if (!psmo.is_object() || !psmo.contains("autoEnableFlag") ||
@@ -394,6 +433,36 @@ std::optional<Tlv> eim_configuration_data_to_asn(const Json &eco)
 // Eco ::= CHOICE { addEim [8], deleteEim [9], updateEim [10], listEim [11] }
 std::optional<Tlv> eco_to_asn_addEim(const Json &eco, uint32_t choice_tag)
 {
+    // Build-time field rules (SGP.32 2.11.1.1.2 / 3.4.2) - an invalid eCO
+    // otherwise burns a counterValue and fails on-card with commandError.
+    // They apply to the structured form only; a complete hex
+    // eimConfigurationData blob is taken as-is.
+    if (eco.is_object() && !eco.contains("eimConfigurationData")) {
+        const bool is_add = choice_tag == tag::CTX_C8;
+        if (is_add &&
+            (!eco.contains("eimId") || !eco.contains("counterValue") ||
+             !(eco.contains("eimPublicKey") || eco.contains("tlsCertificate")))) {
+            LOG_ERROR("REST: addEim requires eimId, counterValue and eimPublicKeyData: ",
+                      eco.dump());
+            return std::nullopt;
+        }
+        // eimFqdn SHALL be provided iff eimIdType is not fqdn (2.11.1.1.1).
+        std::string id_type = eco.value("eimIdType", std::string("proprietary"));
+        if (id_type == "fqdn" && eco.contains("eimFqdn")) {
+            LOG_ERROR("REST: eimFqdn SHALL NOT be provided with eimIdType fqdn "
+                      "(redundant with eimId): ", eco.dump());
+            return std::nullopt;
+        }
+        if (is_add && id_type != "fqdn" && !eco.contains("eimFqdn")) {
+            LOG_ERROR("REST: eimFqdn is required when eimIdType is not fqdn: ", eco.dump());
+            return std::nullopt;
+        }
+        // 3.4.2: an updateEim carries no associationToken.
+        if (!is_add && eco.contains("associationToken")) {
+            LOG_ERROR("REST: updateEim SHALL NOT carry an associationToken: ", eco.dump());
+            return std::nullopt;
+        }
+    }
     // The Eco CHOICE alternative is the implicitly re-tagged
     // EimConfigurationData SEQUENCE.
     std::optional<Tlv> cfg = eim_configuration_data_to_asn(eco);
@@ -833,6 +902,16 @@ Json profile_info_to_json(const Tlv &profile_info)
             return nullptr;
         }
     });
+    // SGP.32 v1.2 flags: fallbackAttribute [38] '9F26' BOOLEAN,
+    // fallbackAllowed [103] '9F67' BOOLEAN, ecallIndication [123] '9F7B'
+    // BOOLEAN - the fallback PSMOs are orderable, so their state must be
+    // visible.
+    if (auto fallback = profile_info.find(tag::FallbackAttribute))
+        out["fallbackAttribute"] = fallback->as_integer() != 0;
+    if (auto fallback_allowed = profile_info.find(tag::FallbackAllowed))
+        out["fallbackAllowed"] = fallback_allowed->as_integer() != 0;
+    if (auto ecall = profile_info.find(tag::EcallIndication))
+        out["ecallIndication"] = ecall->as_integer() != 0;
     // TODO: also extract useful information from the following (optional)
     // fields: notificationConfigurationInfo, profileOwner, dpProprietaryData,
     // profilePolicyRules, serviceSpecificDataStoredInEuicc
@@ -938,29 +1017,43 @@ Json result_to_json_getRATResult(const Tlv &get_rat_result)
 
 Json euicc_result_data_to_json(const Tlv &result_data)
 {
-    static const std::initializer_list<std::pair<int64_t, const char *>> profile_result_names = {
+    // v1.2 result vocabularies (Annex C). named_integer renders unknown
+    // values as plain numbers, so codes a future release adds never throw.
+    static const std::initializer_list<std::pair<int64_t, const char *>> enable_result_names = {
         {0, "ok"}, {1, "iccidOrAidNotFound"}, {2, "profileNotInDisabledState"},
+        {3, "disallowedByPolicy"}, {5, "catBusy"}, {20, "rollbackNotAvailable"},
         {127, "undefinedError"}};
     static const std::initializer_list<std::pair<int64_t, const char *>> disable_result_names = {
         {0, "ok"}, {1, "iccidOrAidNotFound"}, {2, "profileNotInEnabledState"},
-        {127, "undefinedError"}};
+        {3, "disallowedByPolicy"}, {5, "catBusy"}, {127, "undefinedError"}};
+    static const std::initializer_list<std::pair<int64_t, const char *>> delete_result_names = {
+        {0, "ok"}, {1, "iccidOrAidNotFound"}, {2, "profileNotInDisabledState"},
+        {3, "disallowedByPolicy"}, {20, "rollbackNotAvailable"},
+        {21, "returnFallbackProfile"}, {127, "undefinedError"}};
 
     switch (result_data.tag) {
     case tag::CTX_3: // enableResult
-        return Json{{"enableResult", named_integer(result_data.as_integer(), profile_result_names)}};
+        return Json{{"enableResult", named_integer(result_data.as_integer(), enable_result_names)}};
     case tag::CTX_4: // disableResult
         return Json{{"disableResult", named_integer(result_data.as_integer(), disable_result_names)}};
     case tag::CTX_5: // deleteResult
-        return Json{{"deleteResult", named_integer(result_data.as_integer(), profile_result_names)}};
+        return Json{{"deleteResult", named_integer(result_data.as_integer(), delete_result_names)}};
     case tag::ProfileInfoListResponse: // listProfileInfoResult
         return result_to_json_listProfileInfoResult(result_data);
     case tag::CTX_C6: // getRATResult
         return result_to_json_getRATResult(result_data);
-    case tag::CTX_7: // configureAutoEnableResult
-        return Json{{"configureAutoEnableResult",
+    case tag::CTX_7: // configureImmediateEnableResult (v1.2 name)
+        return Json{{"configureImmediateEnableResult",
                      named_integer(result_data.as_integer(),
-                                   {{0, "ok"}, {1, "insufficientMemory"}, {7, "commandError"},
+                                   {{0, "ok"}, {1, "insufficientMemory"},
+                                    {5, "commandError"}, {7, "commandError"},
                                     {127, "undefinedError"}})}};
+    case tag::SetDefaultDpAddressRequest: { // setDefaultDpAddressResult 'BF65'
+        std::optional<Tlv> code = result_data.find(tag::CTX_0);
+        return Json{{"setDefaultDpAddressResult",
+                     named_integer(code ? code->as_integer() : 127,
+                                   {{0, "ok"}, {127, "undefinedError"}})}};
+    }
     case tag::CTX_C8: // addEimResult
         return result_to_json_addEimResult(result_data);
     case tag::CTX_9: // deleteEimResult
@@ -1184,8 +1277,12 @@ std::optional<Tlv> psmo_order_to_euiccPackageSigned(const Json &order, const Byt
             return psmo_to_asn_listProfileInfo(psmo);
         if (kind == "getRAT")
             return psmo_to_asn_getRAT(psmo);
-        if (kind == "configureAutoEnable")
-            return psmo_to_asn_configureAutoEnable(psmo);
+        if (kind == "configureImmediateEnable")
+            return psmo_to_asn_configureImmediateEnable(psmo);
+        if (kind == "configureAutoEnable") // deprecated v1.0 name
+            return psmo_to_asn_configureImmediateEnable(psmo);
+        if (kind == "setDefaultDpAddress")
+            return psmo_to_asn_setDefaultDpAddress(psmo);
         if (kind == "setFallbackAttribute")
             return psmo_to_asn_setFallbackAttribute(psmo);
         if (kind == "unsetFallbackAttribute")
@@ -1197,6 +1294,53 @@ std::optional<Tlv> psmo_order_to_euiccPackageSigned(const Json &order, const Byt
     std::optional<std::vector<Tlv>> psmo_list = convert_order_list(order, "psmo", convert);
     if (!psmo_list)
         return std::nullopt;
+
+    // Package ordering constraints (SGP.32 2.11.1.1.3), validated at build
+    // time so an invalid combination never burns a counterValue on-card:
+    // at most one enable, at most one disable, no listProfileInfo after a
+    // state-changing PSMO, and no enable-with-rollback combined with a
+    // delete (the rollback target must not be deleted; without knowing the
+    // currently enabled profile the combination is blocked conservatively).
+    {
+        int enables = 0, disables = 0;
+        bool state_changed = false, rollback_enable = false, has_delete = false, bad = false;
+        const Json &list = order["psmo"];
+        for (const Json &entry : list) {
+            if (!entry.is_object() || entry.size() != 1)
+                continue;
+            const std::string kind = entry.begin().key();
+            if (kind == "enable") {
+                enables++;
+                state_changed = true;
+                const Json &psmo = entry.begin().value();
+                if (psmo.is_object() && psmo.value("rollback", false))
+                    rollback_enable = true;
+            } else if (kind == "disable") {
+                disables++;
+                state_changed = true;
+            } else if (kind == "delete") {
+                has_delete = true;
+                state_changed = true;
+            } else if (kind == "listProfileInfo" && state_changed) {
+                LOG_ERROR("REST: listProfileInfo after a state-changing PSMO "
+                          "(2.11.1.1.3): ", order.dump());
+                bad = true;
+            }
+        }
+        if (enables > 1 || disables > 1) {
+            LOG_ERROR("REST: more than one enable/disable PSMO in a package "
+                      "(2.11.1.1.3): ", order.dump());
+            bad = true;
+        }
+        if (rollback_enable && has_delete) {
+            LOG_ERROR("REST: enable-with-rollback combined with delete "
+                      "(the rollback target must not be deleted): ", order.dump());
+            bad = true;
+        }
+        if (bad)
+            return std::nullopt;
+    }
+
     // EuiccPackage ::= CHOICE { psmoList [A0] SEQUENCE OF Psmo, ecoList [A1] }
     Tlv euicc_package = Tlv::make(tag::CTX_C0, *psmo_list);
     return format_euiccPackageSigned(euicc_package, eid_value, transaction_id);
@@ -1234,23 +1378,55 @@ std::optional<Tlv> eco_order_to_euiccPackageSigned(const Json &order, const Byte
 
 std::optional<Tlv> edr_order_to_ipaEuiccDataRequest(const Json &order)
 {
-    // TODO: also add support for the optional searchCriteria parameter
     if (!order.is_object() || !order.contains("edr") || !order["edr"].is_object())
         return std::nullopt;
     const Json &edr = order["edr"];
     std::optional<Bytes> tag_list = json_hex(edr, "tagList");
     if (!tag_list)
         return std::nullopt;
-    // IpaEuiccDataRequest ::= [82] SEQUENCE { tagList '5C', euiccCiPKId
-    // SubjectKeyIdentifier OPTIONAL, searchCriteria [1] OPTIONAL }; the
-    // euiccCiPKId keeps its native OCTET STRING tag ('04').
+    // IpaEuiccDataRequest v1.2 ::= [82] SEQUENCE { tagList '5C',
+    //   euiccCiPKIdentifierToBeUsed OCTET STRING ('04') OPTIONAL,
+    //   searchCriteriaNotification [1] CHOICE { seqNumber [0],
+    //     profileManagementOperation [1] } OPTIONAL,
+    //   searchCriteriaEuiccPackageResult [2] CHOICE { seqNumber [0] } OPT,
+    //   eimTransactionId [3] '83' OPTIONAL }
+    // Cross-checked DER: BF52 { 5C .. 04 .. A1{80 ..} A2{80 ..} 83 .. }.
     size_t known = 1;
     std::vector<Tlv> children{Tlv::make(tag::APP_TAG_LIST, *tag_list)};
-    if (edr.contains("euiccCiPKId")) {
-        std::optional<Bytes> pkid = json_hex(edr, "euiccCiPKId");
-        if (!pkid)
+    // v1.2 name euiccCiPKIdentifierToBeUsed; the v1.0 name euiccCiPKId is
+    // still accepted as input.
+    for (const char *key : {"euiccCiPKIdentifierToBeUsed", "euiccCiPKId"}) {
+        if (edr.contains(key)) {
+            std::optional<Bytes> pkid = json_hex(edr, key);
+            if (!pkid)
+                return std::nullopt;
+            children.push_back(Tlv::make(tag::OCTET_STRING, *pkid));
+            known++;
+            break;
+        }
+    }
+    if (edr.contains("searchCriteriaNotification")) {
+        const Json &sc = edr["searchCriteriaNotification"];
+        std::optional<Tlv> alternative;
+        if (sc.is_object() && sc.contains("seqNumber") && sc["seqNumber"].is_number_integer())
+            alternative = Tlv::make_integer(tag::CTX_0, sc["seqNumber"].get<long>());
+        else if (sc.is_object() && sc.contains("profileManagementOperation")) {
+            std::optional<Bytes> bits = json_hex(sc, "profileManagementOperation");
+            if (bits)
+                alternative = Tlv::make(tag::CTX_1, *bits);
+        }
+        if (!alternative)
             return std::nullopt;
-        children.push_back(Tlv::make(tag::OCTET_STRING, *pkid));
+        children.push_back(Tlv::make(tag::CTX_C1, std::vector<Tlv>{*alternative}));
+        known++;
+    }
+    if (edr.contains("searchCriteriaEuiccPackageResult")) {
+        const Json &sc = edr["searchCriteriaEuiccPackageResult"];
+        if (!sc.is_object() || !sc.contains("seqNumber") || !sc["seqNumber"].is_number_integer())
+            return std::nullopt;
+        children.push_back(Tlv::make(
+            tag::CTX_C2,
+            std::vector<Tlv>{Tlv::make_integer(tag::CTX_0, sc["seqNumber"].get<long>())}));
         known++;
     }
     if (edr.size() != known)

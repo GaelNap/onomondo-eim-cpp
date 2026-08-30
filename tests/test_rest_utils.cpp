@@ -16,14 +16,17 @@ static const char *EID_HEX = "89882119900000000000000000000005";
 
 static void test_psmo_order()
 {
+    // NB: listProfileInfo before the state-changing PSMOs - a package with
+    // listProfileInfo after enable/disable/delete is rejected at build time
+    // (SGP.32 2.11.1.1.3, tested below).
     Json order = Json::parse(R"({"psmo": [
-        {"enable": {"iccid": "989444999999990920F3", "rollback": false}},
-        {"disable": {"iccid": "989444999999990920F3"}},
-        {"delete": {"iccid": "989444999999990920F3"}},
         {"listProfileInfo": {"searchCriteria": {"iccid": "989444999999990920F3"},
                              "tagList": "5A9F70"}},
         {"getRAT": {}},
-        {"configureAutoEnable": {"autoEnableFlag": true, "smdpAddress": "smdp.example.com"}}
+        {"configureAutoEnable": {"autoEnableFlag": true, "smdpAddress": "smdp.example.com"}},
+        {"enable": {"iccid": "989444999999990920F3", "rollback": false}},
+        {"disable": {"iccid": "989444999999990920F3"}},
+        {"delete": {"iccid": "989444999999990920F3"}}
     ]})");
     Bytes eid = hex_to_binary(EID_HEX);
     Bytes transaction_id = hex_to_binary("00112233445566778899AABBCCDDEEFF");
@@ -43,17 +46,50 @@ static void test_psmo_order()
     Tlv psmo_list = package->get(tag::CTX_C0);
     std::vector<Tlv> psmos = psmo_list.children();
     CHECK_EQ(psmos.size(), static_cast<size_t>(6));
-    // enable [3] without rollback: only the iccid child
-    CHECK_EQ(binary_to_hex(psmos[0].encode()), "A30C5A0A989444999999990920F3");
-    CHECK_EQ(psmos[1].tag, tag::CTX_C4);
-    CHECK_EQ(psmos[2].tag, tag::CTX_C5);
     // listProfileInfo [45]: searchCriteria [0] with iccid alternative + tagList '5C'
-    CHECK_EQ(binary_to_hex(psmos[3].encode()), "BF2D13A00C5A0A989444999999990920F35C035A9F70");
+    CHECK_EQ(binary_to_hex(psmos[0].encode()), "BF2D13A00C5A0A989444999999990920F35C035A9F70");
     // getRAT [6]: empty
-    CHECK_EQ(binary_to_hex(psmos[4].encode()), "A600");
-    // configureAutoEnable [7]: autoEnableFlag [0] NULL + smdpAddress [2]
-    CHECK_EQ(binary_to_hex(psmos[5].encode()),
+    CHECK_EQ(binary_to_hex(psmos[1].encode()), "A600");
+    // configureAutoEnable/configureImmediateEnable [7]: flag [0] NULL + address [2]
+    CHECK_EQ(binary_to_hex(psmos[2].encode()),
              "A71480008210736D64702E6578616D706C652E636F6D");
+    // enable [3] without rollback: only the iccid child
+    CHECK_EQ(binary_to_hex(psmos[3].encode()), "A30C5A0A989444999999990920F3");
+    CHECK_EQ(psmos[4].tag, tag::CTX_C4);
+    CHECK_EQ(psmos[5].tag, tag::CTX_C5);
+
+    // 2.11.1.1.3 ordering constraints are enforced at build time:
+    Json bad_order = Json::parse(R"({"psmo": [
+        {"delete": {"iccid": "989444999999990920F3"}},
+        {"listProfileInfo": {}}
+    ]})");
+    CHECK(!rest_utils::psmo_order_to_euiccPackageSigned(bad_order, eid, transaction_id));
+    bad_order = Json::parse(R"({"psmo": [
+        {"enable": {"iccid": "989444999999990920F3", "rollback": false}},
+        {"enable": {"iccid": "989444999999990921F3", "rollback": false}}
+    ]})");
+    CHECK(!rest_utils::psmo_order_to_euiccPackageSigned(bad_order, eid, transaction_id));
+    bad_order = Json::parse(R"({"psmo": [
+        {"enable": {"iccid": "989444999999990920F3", "rollback": true}},
+        {"delete": {"iccid": "989444999999990921F3"}}
+    ]})");
+    CHECK(!rest_utils::psmo_order_to_euiccPackageSigned(bad_order, eid, transaction_id));
+
+    // v1.2 additions: setDefaultDpAddress (BF65 { 80 <utf8> }, cross-checked
+    // against the compiled official module) and the configureImmediateEnable
+    // rename (same tags as configureAutoEnable).
+    Json v12_order = Json::parse(R"({"psmo": [
+        {"setDefaultDpAddress": {"defaultDpAddress": "dp.x"}},
+        {"configureImmediateEnable": {"immediateEnableFlag": true}}
+    ]})");
+    std::optional<Tlv> v12 =
+        rest_utils::psmo_order_to_euiccPackageSigned(v12_order, eid, transaction_id);
+    CHECK(v12.has_value());
+    if (v12) {
+        std::vector<Tlv> entries = v12->get(tag::CTX_C0).children();
+        CHECK_EQ(binary_to_hex(entries.at(0).encode()), "BF6506800464702E78");
+        CHECK_EQ(binary_to_hex(entries.at(1).encode()), "A7028000");
+    }
 
     // enable with rollback carries the rollbackFlag NULL
     Json rollback_order = Json::parse(
@@ -136,10 +172,13 @@ static void test_structured_eco_order()
     // minimal fake SubjectPublicKeyInfo: SEQUENCE { SEQUENCE { OID 1.2 },
     // BIT STRING }
     const std::string spki_hex = "3009300306012A030200FF";
+    // eimIdType oid + eimFqdn: with a non-fqdn id type the eimFqdn SHALL be
+    // provided (2.11.1.1.1) - and with eimIdType fqdn it SHALL NOT (tested
+    // below). Mirrors the demo identity (an OID-typed eimId).
     Json order = Json::parse(R"({"eco": [{"addEim": {
-        "eimId": "myEim",
+        "eimId": "1.3.6.1.4.1.3.66666.1.800.10",
         "eimFqdn": "eim.example.com",
-        "eimIdType": "fqdn",
+        "eimIdType": "oid",
         "counterValue": 0,
         "associationToken": -1,
         "eimPublicKey": ")" + spki_hex + R"(",
@@ -153,9 +192,26 @@ static void test_structured_eco_order()
     Tlv eco = package->get(tag::CTX_C1).children().at(0);
     CHECK_EQ(eco.tag, tag::CTX_C8); // addEim
     Tlv cfg(tag::SEQUENCE, eco.value);
-    CHECK_EQ(cfg.get(tag::CTX_0).as_string(), "myEim");
+    CHECK_EQ(cfg.get(tag::CTX_0).as_string(), "1.3.6.1.4.1.3.66666.1.800.10");
     CHECK_EQ(cfg.get(tag::CTX_1).as_string(), "eim.example.com");
-    CHECK_EQ(cfg.get(tag::CTX_2).as_integer(), 2);  // eimIdTypeFqdn
+    CHECK_EQ(cfg.get(tag::CTX_2).as_integer(), 1);  // eimIdTypeOid
+
+    // 2.11.1.1.1 / 3.4.2 field rules are enforced at build time: eimFqdn
+    // with eimIdType fqdn is redundant and rejected...
+    Json bad_eco = Json::parse(R"({"eco": [{"addEim": {
+        "eimId": "eim.example.com", "eimFqdn": "eim.example.com",
+        "eimIdType": "fqdn", "counterValue": 0,
+        "eimPublicKey": ")" + spki_hex + R"("}}]})");
+    CHECK(!rest_utils::eco_order_to_euiccPackageSigned(bad_eco, eid, transaction_id));
+    // ...an addEim without key material is rejected...
+    bad_eco = Json::parse(R"({"eco": [{"addEim": {
+        "eimId": "x", "eimFqdn": "eim.example.com", "counterValue": 0}}]})");
+    CHECK(!rest_utils::eco_order_to_euiccPackageSigned(bad_eco, eid, transaction_id));
+    // ...and an updateEim SHALL NOT carry an associationToken.
+    bad_eco = Json::parse(R"({"eco": [{"updateEim": {
+        "eimId": "x", "eimFqdn": "eim.example.com", "counterValue": 1,
+        "associationToken": 5}}]})");
+    CHECK(!rest_utils::eco_order_to_euiccPackageSigned(bad_eco, eid, transaction_id));
     CHECK_EQ(cfg.get(tag::CTX_3).as_integer(), 0);  // counterValue
     CHECK_EQ(cfg.get(tag::CTX_4).as_integer(), -1); // associationToken
     // eimPublicKeyData [5]: explicit wrapper around eimPublicKey [0]

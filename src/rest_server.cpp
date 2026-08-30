@@ -372,6 +372,18 @@ void setup_routes(httplib::Server &server)
     // The legacy JSON REST API is deprecated (default off, removed in the
     // next release) - the operator ASN.1 channel above replaces it. The
     // web UI and the info page below stay available either way.
+    // Web UI assets (the TLV codec and the operator-channel client).
+    server.Get(R"(/js/([0-9a-z-]+\.js))",
+               [](const httplib::Request &req, httplib::Response &res) {
+                   try {
+                       res.set_content(read_file(config().webui_path + "/js/" +
+                                                 std::string(req.matches[1])),
+                                       "text/javascript");
+                   } catch (const std::exception &) {
+                       res.status = 404;
+                   }
+               });
+
     if (!config().rest_json_enable) {
         LOG_NOTICE("REST: legacy JSON API disabled (rest_json_enable=false)");
         server.Get("/ui", handle_ui);

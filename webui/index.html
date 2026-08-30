@@ -182,6 +182,7 @@
   <nav>
     <a href="#/" id="navDevices">Devices</a>
     <a href="#/orders" id="navOrders">Orders</a>
+    <a href="#/trace" id="navTrace">Protocol</a>
   </nav>
   <span class="sub" id="eimInfo">connecting&hellip;</span>
 </header>
@@ -191,6 +192,8 @@ simulated locally (they are not sent to any eUICC).</div>
 <main id="main"></main>
 
 <script src="demo-data.js"></script>
+<script src="js/tlv.js"></script>
+<script src="js/op-client.js"></script>
 <script>
 "use strict";
 
@@ -406,22 +409,20 @@ function demoApi(url, options) {
   return demoResponse({ status: "error" }, 404);
 }
 
-// Route API calls either to the real eIM REST API or to the demo mock.
+// Route API calls either to the operator ASN.1 channel (every byte on the
+// wire is DER, see js/op-client.js) or to the demo mock.
 async function apiFetch(url, options) {
   if (DEMO)
     return demoApi(url, options);
-  return fetch(url, options);
+  return OP.adapter(url, options);
 }
 
 // Detect whether an eIM backend is answering; fall back to demo mode.
 async function detectBackend() {
   try {
-    const response = await fetch("/device/list", { cache: "no-store" });
-    if (response.ok) {
-      const body = await response.json();
-      if (body && Array.isArray(body.devices))
-        return; // real backend present
-    }
+    const info = await OP.info();
+    if (info && info.eimId)
+      return; // real backend present
   } catch (e) { /* no backend */ }
   DEMO = true;
   initDemoStore();
@@ -434,9 +435,11 @@ async function loadInfo() {
     const info = await (await apiFetch("/")).json();
     eimId = info.eimId;
     document.getElementById("eimInfo").textContent =
-        "eimId " + info.eimId + " · v" + info.vsn + " · ESipa " + info.esipaIp + ":" +
-        info.esipaPort + (DEMO ? " · DEMO" : "");
+        "eimId " + info.eimId + (info.eimIdType ? " (" + info.eimIdType + ")" : "") +
+        " · v" + info.vsn + (info.eimFqdn ? " · " + info.eimFqdn : "") +
+        (DEMO ? " · DEMO" : "");
     window.eimConfigurationData = info.eimConfigurationData;
+    window.addInitialEimRequest = info.addInitialEimRequest;
   } catch (e) {
     document.getElementById("eimInfo").textContent = "info endpoint unreachable";
   }
@@ -452,22 +455,120 @@ function route() {
   const deviceMatch = hash.match(/^#\/device\/([0-9A-Fa-f]+)/);
   const createMatch = hash.match(/^#\/create(?:\/([0-9A-Fa-f]+))?/);
   const ordersMatch = hash.match(/^#\/orders(?:\/([0-9A-Fa-f]+))?/);
-  document.getElementById("navDevices").classList.toggle("active", !ordersMatch && !createMatch);
+  const traceMatch = hash.match(/^#\/trace(?:\/([0-9a-f-]+))?/);
+  document.getElementById("navDevices").classList.toggle("active",
+      !ordersMatch && !createMatch && !traceMatch);
   document.getElementById("navOrders").classList.toggle("active", !!ordersMatch || !!createMatch);
+  document.getElementById("navTrace").classList.toggle("active", !!traceMatch);
   if (deviceMatch) {
     renderDevicePage(deviceMatch[1]);
-    refreshTimer = setInterval(() => renderDevicePage(deviceMatch[1], true), 3000);
+    refreshTimer = setInterval(() => renderDevicePage(deviceMatch[1], true), 10000);
   } else if (createMatch) {
     renderCreatePage(createMatch[1] || null);
+  } else if (traceMatch) {
+    renderTracePage(traceMatch[1] || null);
   } else if (ordersMatch) {
     renderOrdersPage(ordersMatch[1] || null);
-    refreshTimer = setInterval(() => { if (autoRefreshEnabled()) refreshOrders(); }, 3000);
+    refreshTimer = setInterval(() => { if (autoRefreshEnabled()) refreshOrders(); }, 10000);
   } else {
     renderDevicesPage();
-    refreshTimer = setInterval(() => renderDevicesPage(true), 4000);
+    refreshTimer = setInterval(() => renderDevicesPage(true), 10000);
   }
 }
 window.addEventListener("hashchange", route);
+
+/* ================================================================== *
+ * live updates: long-poll the operator event stream and refresh the
+ * current page when something relevant happens. The interval timers
+ * above only remain as a slow fallback (e.g. for the demo mode).
+ * ================================================================== */
+let liveSinceId = 0;
+async function liveLoop() {
+  for (;;) {
+    if (DEMO) return;
+    try {
+      const batch = await OP.pollEvents(liveSinceId, 25000);
+      liveSinceId = batch.lastId;
+      if (batch.events.length === 0 && !batch.gap) continue;
+      const hash = location.hash || "#/";
+      const deviceMatch = hash.match(/^#\/device\/([0-9A-Fa-f]+)/);
+      if (deviceMatch) {
+        const mine = batch.gap || batch.events.some(e =>
+            (e.eidValue || "").toUpperCase() === deviceMatch[1].toUpperCase());
+        if (mine) renderDevicePage(deviceMatch[1], true);
+      } else if (hash.match(/^#\/trace/)) {
+        renderTracePage(traceOrderFilter, true);
+      } else if (hash.match(/^#\/orders/)) {
+        if (autoRefreshEnabled()) refreshOrders();
+      } else if (!hash.match(/^#\/create/)) {
+        renderDevicesPage(true);
+      }
+    } catch (e) {
+      await new Promise(resolve => setTimeout(resolve, 3000));
+    }
+  }
+}
+
+/* ================================================================== *
+ * protocol trace page (live ESipa/ES9+ message timeline)
+ * ================================================================== */
+let traceOrderFilter = null;
+const traceExpanded = new Set();
+
+function toggleTraceRow(id) {
+  if (traceExpanded.has(id)) traceExpanded.delete(id); else traceExpanded.add(id);
+  renderTracePage(traceOrderFilter, true);
+}
+
+async function renderTracePage(resourceId, silent) {
+  traceOrderFilter = resourceId;
+  let entries = [];
+  try {
+    entries = await OP.getTrace(resourceId || null, null, 0);
+  } catch (e) { if (silent) return; }
+  entries.reverse(); // newest first
+  const dirBadge = d =>
+      d === "esipaRx" ? '<span class="badge work">IPA &#8594; eIM</span>' :
+      d === "esipaTx" ? '<span class="badge done-ok">eIM &#8594; IPA</span>' :
+      d === "es9pTx" ? '<span class="badge new">eIM &#8594; SM-DP+</span>' :
+      '<span class="chip">' + escapeHtml(d) + "</span>";
+  let rows = "";
+  for (const entry of entries) {
+    const open = traceExpanded.has(entry.id);
+    let detail = "";
+    if (open) {
+      let tree = "";
+      try {
+        tree = '<ul class="tree">' +
+               renderTree(TLV.tree(TLV.parseAll(TLV.unhex(entry.der)))) + "</ul>";
+      } catch (e) { tree = ""; }
+      detail = '<tr><td colspan="6"><pre class="hex">' + escapeHtml(entry.der) +
+               "</pre>" + tree + "</td></tr>";
+    }
+    rows += '<tr style="cursor:pointer" onclick="toggleTraceRow(' + entry.id + ')">' +
+        "<td>" + fmtDate(entry.ts) + "</td>" +
+        "<td>" + dirBadge(entry.direction) + "</td>" +
+        "<td>" + escapeHtml(entry.name) + "</td>" +
+        '<td class="mono">' + (entry.eidValue ? '<a href="#/device/' + entry.eidValue + '">' +
+            entry.eidValue.slice(0, 10) + "&hellip;</a>" : dash) + "</td>" +
+        '<td class="mono">' + (entry.resourceId ? '<a href="#/trace/' + entry.resourceId + '">' +
+            entry.resourceId.slice(0, 8) + "&hellip;</a>" : dash) + "</td>" +
+        "<td>" + (entry.der.length / 2) + " B</td></tr>" + detail;
+  }
+  document.getElementById("main").innerHTML =
+      '<div class="crumbs">&#127968; <a href="#/">Devices</a> &nbsp;&#8250;&nbsp; Protocol trace' +
+      (resourceId ? ' &nbsp;&#8250;&nbsp; order ' + resourceId : "") + "</div>" +
+      '<div class="pagehead"><h2>Protocol trace</h2><span class="spacer"></span>' +
+      (resourceId ? '<button onclick="location.hash=\'#/trace\'">show all</button>' : "") +
+      '<span class="hint">live &mdash; every ESipa / ES9+ message; click a row for DER + ASN.1</span>' +
+      '<button onclick="renderTracePage(traceOrderFilter)">&#8635; Refresh</button></div>' +
+      '<div class="panel"><div class="body" style="padding-top:8px">' +
+      (entries.length
+          ? '<table class="list"><tr><th>Time</th><th>Direction</th><th>Message</th>' +
+            "<th>EID</th><th>Order</th><th>Size</th></tr>" + rows + "</table>"
+          : '<div class="empty">no protocol messages recorded yet</div>') +
+      "</div></div>";
+}
 
 /* ================================================================== *
  * devices list (home)
@@ -856,7 +957,7 @@ function renderTypeFields(typeKey) {
                "</div>") +
            formrow("Search Criteria", '<select id="fCriteria"><option value="">(none)</option>' +
                '<option value="iccid">ICCID</option><option value="isdpAid">ISD-P AID</option>' +
-               '<option value="profileClass">Profile Class</option></select>') +
+               "</select>") +
            formrow("Criteria Value", '<input type="text" id="fCriteriaValue" class="mono" placeholder="hex value">');
   case "updateFallback":
     return formrow("Operation", '<div class="radio-group">' +
@@ -1257,7 +1358,11 @@ async function createOrder() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ eidValue: eid.toUpperCase(), order: order }),
     });
-    if (!response.ok && response.status !== 303) throw "server answered HTTP " + response.status;
+    if (!response.ok && response.status !== 303) {
+      let detail = "";
+      try { detail = (await response.json()).message || ""; } catch (e) {}
+      throw detail || ("server answered HTTP " + response.status);
+    }
     const match = response.url.match(/\/lookup\/([0-9a-f-]+)/);
     showCreateMsg("ok", "✓ order created (resourceId " + (match ? match[1] : "?") +
                         ") — pending until the eSIM fetches it");
@@ -1307,10 +1412,17 @@ function statusBadge(order) {
   if (order.status === "new") return '<span class="badge new">PENDING</span>';
   if (order.status === "work") return '<span class="badge work">IN&nbsp;PROGRESS</span>';
   if (order.status === "done") {
-    const outcome = JSON.stringify(order.outcome || []);
-    const failed = /error|Error|stuckOrder|noshowOrder|abortedOrder|badOrder|Mismatch/.test(outcome) &&
-                   !/"ok"/.test(outcome) && !/appletParameters/.test(outcome);
-    return '<span class="badge ' + (failed ? "done-err" : "done-ok") + '">DONE</span>';
+    let failed;
+    if (order.resultClass !== undefined) {
+      failed = !(order.resultClass === "success" || order.resultClass === "partialSuccess");
+    } else { // demo mode: judge from the mock outcome
+      const outcome = JSON.stringify(order.outcome || []);
+      failed = /error|Error|stuckOrder|noshowOrder|abortedOrder|badOrder|Mismatch/.test(outcome) &&
+               !/"ok"/.test(outcome) && !/appletParameters/.test(outcome);
+    }
+    return '<span class="badge ' + (failed ? "done-err" : "done-ok") + '">DONE' +
+           (order.resultClass && order.resultClass !== "success"
+               ? " &middot; " + escapeHtml(order.resultClass) : "") + "</span>";
   }
   return '<span class="chip">' + order.status + "</span>";
 }
@@ -1351,10 +1463,23 @@ function renderOrder(order) {
   const date = new Date(parseInt(order.timestamp, 10) * 1000);
   let body = "";
   if (open) {
-    body += "<h3>Order (as submitted)</h3><pre class=\"json\">" +
-            escapeHtml(JSON.stringify(order.resource ? order.resource.order : null, null, 2)) + "</pre>";
-    body += "<h3>Outcome (result of order)</h3><pre class=\"json\">" +
-            escapeHtml(outcome ? JSON.stringify(outcome, null, 2) : "(no result yet)") + "</pre>";
+    body += "<h3>Order (as submitted, SGP.32 v1.2 DER)</h3>";
+    if (order.orderDer) {
+      body += '<pre class="hex">' + escapeHtml(order.orderDer) + "</pre>";
+      if (order.orderTree)
+        body += '<ul class="tree">' + renderTree(order.orderTree) + "</ul>";
+    } else if (order.resource && order.resource.order !== undefined) {
+      body += "<pre class=\"json\">" + // demo mode only
+              escapeHtml(JSON.stringify(order.resource.order, null, 2)) + "</pre>";
+    } else {
+      body += '<pre class="hex">(order payload not recorded)</pre>';
+    }
+    if (order.resultClass !== undefined)
+      body += "<h3>Result</h3><div><span class=\"chip\">" +
+              escapeHtml(order.resultClass) + "</span></div>";
+    else if (outcome)
+      body += "<h3>Outcome (result of order)</h3><pre class=\"json\">" +
+              escapeHtml(JSON.stringify(outcome, null, 2)) + "</pre>";
     body += "<h3>Result raw data (last ESipa message from eSIM)</h3>";
     body += order.rawData
         ? '<pre class="hex">' + escapeHtml(order.rawData) + "</pre>"
@@ -1363,7 +1488,10 @@ function renderOrder(order) {
     body += order.interpretation
         ? '<ul class="tree">' + renderTree(order.interpretation) + "</ul>"
         : '<div class="hint">nothing to interpret yet &mdash; the eSIM has not answered</div>';
-    body += '<div style="margin-top:12px"><button class="small danger" ' +
+    body += '<div style="margin-top:12px">' +
+            '<button class="small" onclick="event.stopPropagation();location.hash=\'#/trace/' +
+            order.resourceId + '\'">protocol trace</button> ' +
+            '<button class="small danger" ' +
             'onclick="deleteOrder(event, \'' + order.facility + "', '" + order.resourceId +
             '\')">delete order</button></div>';
   }
@@ -1419,6 +1547,7 @@ async function refreshOrders() {
   await detectBackend();
   loadInfo();
   route();
+  liveLoop();
 })();
 </script>
 </body>

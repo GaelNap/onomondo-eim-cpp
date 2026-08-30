@@ -22,5 +22,7 @@
         "config/sgp26_test_root_ci_cert_brainpool.crt"
     ],
     "db_path": "db/onomondo_eim.db",
-    "log_level": "info"
+    "log_level": "info",
+    "eim_fqdn": "eim.local.des.com",
+    "smdp_default_address": "icedemo-testlab.stg.ondemandconnectivity.com"
 }

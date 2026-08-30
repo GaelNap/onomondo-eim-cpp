@@ -2,14 +2,14 @@
     "esipa_ip": "127.0.0.1",
     "esipa_port": 8000,
     "esipa_ssl_disable": false,
-    "esipa_ssl_cert": "config/sample_ssl_cert.crt",
-    "esipa_ssl_key": "config/sample_ssl_cert.key",
+    "esipa_ssl_cert": "config/demo_eim_tls.crt",
+    "esipa_ssl_key": "config/demo_eim_tls.key",
     "rest_ip": "127.0.0.1",
     "rest_port": 8080,
-    "eim_id": "eIM",
+    "eim_id": "1.3.6.1.4.1.3.66666.1.800.10",
     "es9p_ssl_disable": false,
-    "eim_cert": "config/sample_eim_cert_nist.crt",
-    "eim_key": "config/sample_eim_cert_nist.key",
+    "eim_cert": "config/demo_eim_sign.crt",
+    "eim_key": "config/demo_eim_sign.key",
     "counter_value": 1,
     "consumer_euicc": true,
     "rest_timeout_stuck": 300,
@@ -22,5 +22,12 @@
         "config/sgp26_test_root_ci_cert_brainpool.crt"
     ],
     "db_path": "db/onomondo_eim.db",
-    "log_level": "notice"
+    "log_level": "notice",
+    "esipa_ssl_chain": "config/demo_eim_tls_chain.crt",
+    "esipa_ssl_groups": "P-256",
+    "esipa_ssl_strict_sni": false,
+    "eim_id_type": "oid",
+    "eim_fqdn": "eim.local.des.com",
+    "eim_tls_trust_cert": "config/demo_eim_ca.crt",
+    "smdp_default_address": "icedemo-testlab.stg.ondemandconnectivity.com"
 }

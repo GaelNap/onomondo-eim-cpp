@@ -4,9 +4,15 @@
 
 #include "esipa_server.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <set>
+#include <stdexcept>
+#include <vector>
 
 #include <httplib.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
 
 #include "config.hpp"
 #include "db.hpp"
@@ -126,6 +132,111 @@ void setup_routes(httplib::Server &server)
     });
 }
 
+// --- TLS server setup (SGP.32 sections 2.6.3.2 and 2.6.5) -----------------
+//
+// The ESipa TLS server must present an ECDSA certificate (the mandated
+// cipher suites are TLS_ECDHE_ECDSA_*), enforce a TLS 1.2 floor and support
+// the server_name (SNI) extension: an eIM server that supports SNI SHALL
+// select the certificate by the requested name, answer an unrecognized FQDN
+// with a fatal unrecognized_name(112) alert (config esipa_ssl_strict_sni)
+// and serve a default-domain certificate when server_name is absent.
+// Name matching is case-insensitive (see the SGP.22 v2.7 section 6.2 NOTE:
+// devices typically lowercase the FQDN in SNI but are not mandated to).
+
+std::string lowercased(std::string s)
+{
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    return s;
+}
+
+// State referenced by the OpenSSL servername callback. Owned by the Server
+// object (via shared_ptr<void>) so it outlives all TLS sessions.
+struct TlsSniState {
+    std::string default_name; // lowercased eim_fqdn (may be empty)
+    bool strict = false;
+    // Additional server names with their own certificate contexts.
+    std::vector<std::pair<std::string, SSL_CTX *>> extra;
+
+    ~TlsSniState()
+    {
+        for (auto &entry : extra)
+            SSL_CTX_free(entry.second);
+    }
+};
+
+// Hardening + certificate setup shared by the default context and every
+// per-SNI-name context. The httplib callback constructor applies NO
+// defaults, so everything the path-based constructor would set (see
+// httplib.h SSLServer::SSLServer) must be re-applied here.
+bool setup_tls_ctx(SSL_CTX &ctx, const std::string &cert, const std::string &key)
+{
+    const Config &cfg = config();
+    SSL_CTX_set_options(&ctx, SSL_OP_NO_COMPRESSION |
+                                  SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION |
+                                  SSL_OP_CIPHER_SERVER_PREFERENCE);
+    if (SSL_CTX_set_min_proto_version(&ctx, TLS1_2_VERSION) != 1)
+        return false;
+    // TLS 1.2: only the SGP.32 2.6.3.2 mandated ECDHE-ECDSA GCM suites.
+    if (SSL_CTX_set_cipher_list(&ctx, "ECDHE-ECDSA-AES128-GCM-SHA256:"
+                                      "ECDHE-ECDSA-AES256-GCM-SHA384") != 1)
+        return false;
+    // TLS 1.3: the mandated AES-GCM suites.
+    if (SSL_CTX_set_ciphersuites(&ctx, "TLS_AES_128_GCM_SHA256:"
+                                       "TLS_AES_256_GCM_SHA384") != 1)
+        return false;
+    if (!cfg.esipa_ssl_groups.empty() &&
+        SSL_CTX_set1_groups_list(&ctx, cfg.esipa_ssl_groups.c_str()) != 1) {
+        LOG_ERROR("Invalid esipa_ssl_groups: ", cfg.esipa_ssl_groups);
+        return false;
+    }
+    if (SSL_CTX_use_certificate_chain_file(&ctx, cert.c_str()) != 1 ||
+        SSL_CTX_use_PrivateKey_file(&ctx, key.c_str(), SSL_FILETYPE_PEM) != 1 ||
+        SSL_CTX_check_private_key(&ctx) != 1) {
+        LOG_ERROR("Cannot load TLS certificate/key: ", cert, " / ", key);
+        return false;
+    }
+    // SGP.32 2.6.3.2 / 2.6.4.4: the certificate must be ECDSA - an RSA
+    // certificate can never complete a handshake against the mandated
+    // ECDHE-ECDSA suites and fails silently before any request is logged.
+    if (X509 *x = SSL_CTX_get0_certificate(&ctx)) {
+        EVP_PKEY *pkey = X509_get0_pubkey(x);
+        if (pkey && EVP_PKEY_base_id(pkey) != EVP_PKEY_EC)
+            LOG_ERROR("ESipa TLS certificate ", cert, " is not ECDSA - a conformant "
+                      "IPA offering only the mandated ECDHE-ECDSA cipher suites "
+                      "CANNOT complete the TLS handshake with this certificate");
+    }
+    return true;
+}
+
+int sni_servername_cb(SSL *ssl, int *al, void *arg)
+{
+    auto *state = static_cast<TlsSniState *>(arg);
+    const char *name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+    if (!name || !*name) {
+        // No server_name: serve the default-domain certificate.
+        return SSL_TLSEXT_ERR_OK;
+    }
+    std::string requested = lowercased(name);
+    if (!state->default_name.empty() && requested == state->default_name)
+        return SSL_TLSEXT_ERR_OK;
+    for (const auto &entry : state->extra) {
+        if (requested == entry.first) {
+            SSL_set_SSL_CTX(ssl, entry.second);
+            return SSL_TLSEXT_ERR_OK;
+        }
+    }
+    if (state->strict) {
+        LOG_INFO("TLS SNI: rejecting unrecognized server name '", requested,
+                 "' with fatal unrecognized_name alert");
+        *al = SSL_AD_UNRECOGNIZED_NAME; // 112, per SGP.32 2.6.5
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    LOG_INFO("TLS SNI: unrecognized server name '", requested,
+             "', serving the default certificate (esipa_ssl_strict_sni=false)");
+    return SSL_TLSEXT_ERR_OK;
+}
+
 } // namespace
 
 Server::Server()
@@ -134,12 +245,48 @@ Server::Server()
     if (cfg.esipa_ssl_disable) {
         LOG_NOTICE("Starting ESipa HTTP server at ", cfg.esipa_ip, ":", cfg.esipa_port, "...");
         server_ = std::make_unique<httplib::Server>();
-    } else {
-        LOG_NOTICE("Starting ESipa HTTPs server at ", cfg.esipa_ip, ":", cfg.esipa_port,
-                   "... certificate: ", cfg.esipa_ssl_cert, " key: ", cfg.esipa_ssl_key);
-        server_ = std::make_unique<httplib::SSLServer>(cfg.esipa_ssl_cert.c_str(),
-                                                       cfg.esipa_ssl_key.c_str());
+        setup_routes(*server_);
+        return;
     }
+
+    const std::string &cert =
+        cfg.esipa_ssl_chain.empty() ? cfg.esipa_ssl_cert : cfg.esipa_ssl_chain;
+    if (cert.find("sample_ssl_cert") != std::string::npos)
+        LOG_NOTICE("ESipa TLS uses the shipped RSA sample certificate - a real "
+                   "IPA cannot connect; generate an ECDSA chain with "
+                   "contrib/make_eim_certificate.sh");
+    if (cfg.eim_fqdn.empty())
+        LOG_NOTICE("Config eim_fqdn is not set - TLS SNI has no default domain "
+                   "name; using the certificate for every requested name");
+
+    auto state = std::make_shared<TlsSniState>();
+    state->default_name = lowercased(cfg.eim_fqdn);
+    state->strict = cfg.esipa_ssl_strict_sni;
+    for (const auto &sni : cfg.esipa_sni_certs) {
+        SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+        if (!ctx || !setup_tls_ctx(*ctx, sni.cert, sni.key)) {
+            if (ctx)
+                SSL_CTX_free(ctx);
+            throw std::runtime_error("Cannot set up TLS context for SNI name " + sni.name);
+        }
+        state->extra.emplace_back(lowercased(sni.name), ctx);
+    }
+    tls_state_ = state;
+
+    LOG_NOTICE("Starting ESipa HTTPs server at ", cfg.esipa_ip, ":", cfg.esipa_port,
+               "... certificate: ", cert, " key: ", cfg.esipa_ssl_key,
+               " sni-default: ", cfg.eim_fqdn.empty() ? "(any)" : cfg.eim_fqdn,
+               cfg.esipa_ssl_strict_sni ? " (strict)" : "");
+    TlsSniState *state_ptr = state.get();
+    server_ = std::make_unique<httplib::SSLServer>(
+        [state_ptr, cert](SSL_CTX &ctx) {
+            const Config &c = config();
+            if (!setup_tls_ctx(ctx, cert, c.esipa_ssl_key))
+                return false;
+            SSL_CTX_set_tlsext_servername_callback(&ctx, sni_servername_cb);
+            SSL_CTX_set_tlsext_servername_arg(&ctx, state_ptr);
+            return true;
+        });
     setup_routes(*server_);
 }
 

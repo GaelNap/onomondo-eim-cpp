@@ -35,6 +35,9 @@ public:
 
 private:
     std::unique_ptr<httplib::Server> server_;
+    // Opaque TLS/SNI state (extra SSL_CTXs and name mapping); must outlive
+    // the server since the OpenSSL servername callback points into it.
+    std::shared_ptr<void> tls_state_;
 };
 
 } // namespace esipa

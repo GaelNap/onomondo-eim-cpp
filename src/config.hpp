@@ -13,14 +13,46 @@
 namespace eim {
 
 struct Config {
+    // An additional server name -> certificate mapping for TLS SNI
+    // (see esipa_sni_certs in config/eim.json).
+    struct SniCert {
+        std::string name; // server name (FQDN), matched case-insensitively
+        std::string cert; // certificate (or chain) file, leaf first
+        std::string key;  // private key file
+    };
+
     std::string esipa_ip = "127.0.0.1";
     int esipa_port = 8000;
     bool esipa_ssl_disable = false;
     std::string esipa_ssl_cert = "config/sample_ssl_cert.crt";
     std::string esipa_ssl_key = "config/sample_ssl_cert.key";
+    // Optional certificate chain file (leaf first, then intermediates/CA).
+    // When set it is used instead of esipa_ssl_cert.
+    std::string esipa_ssl_chain;
+    // TLS supported groups (SGP.32 2.6.3.2: secp256r1 SHALL, brainpoolP256r1
+    // MAY). Widen to "P-256:brainpoolP256r1" for a brainpool leaf.
+    std::string esipa_ssl_groups = "P-256";
+    // SGP.32 2.6.5: when true, a TLS server_name that matches neither
+    // eim_fqdn nor an esipa_sni_certs entry aborts the handshake with a
+    // fatal unrecognized_name(112) alert. When false (default) the default
+    // certificate is served and the mismatch is logged.
+    bool esipa_ssl_strict_sni = false;
+    std::vector<SniCert> esipa_sni_certs;
     std::string rest_ip = "127.0.0.1";
     int rest_port = 8080;
     std::string eim_id = "eIM";
+    // eimIdType of the eimId above: "oid", "fqdn" or "proprietary".
+    std::string eim_id_type = "proprietary";
+    // The eIM's FQDN: the TLS default domain / expected SNI value and (for
+    // eim_id_type != fqdn) the eimFqdn provisioned to the eUICC. Falls back
+    // to esipa_ip when unset (with a startup warning).
+    std::string eim_fqdn;
+    // Certificate provisioned as trustedPublicKeyDataTls (the TLS trust
+    // anchor the IPA pins). Defaults to esipa_ssl_cert when unset.
+    std::string eim_tls_trust_cert;
+    // Default SM-DP+ address, e.g. used to compose activation codes from a
+    // matching ID. Never hardcode an SM-DP+ address in code.
+    std::string smdp_default_address;
     bool es9p_ssl_disable = false;
     std::string eim_cert = "config/sample_eim_cert_nist.crt";
     std::string eim_key = "config/sample_eim_cert_nist.key";

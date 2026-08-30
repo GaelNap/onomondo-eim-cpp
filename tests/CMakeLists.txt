@@ -21,3 +21,7 @@ add_test(NAME test_crypto COMMAND test_crypto WORKING_DIRECTORY ${CMAKE_SOURCE_D
 add_executable(test_eim test_eim.cpp)
 target_link_libraries(test_eim PRIVATE eim_core)
 add_test(NAME test_eim COMMAND test_eim WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+add_executable(test_tls test_tls.cpp)
+target_link_libraries(test_tls PRIVATE eim_core)
+add_test(NAME test_tls COMMAND test_tls WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

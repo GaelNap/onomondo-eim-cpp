@@ -35,9 +35,27 @@ Config Config::load(const std::string &path)
     cfg.esipa_ssl_disable = j.value("esipa_ssl_disable", cfg.esipa_ssl_disable);
     cfg.esipa_ssl_cert = j.value("esipa_ssl_cert", cfg.esipa_ssl_cert);
     cfg.esipa_ssl_key = j.value("esipa_ssl_key", cfg.esipa_ssl_key);
+    cfg.esipa_ssl_chain = j.value("esipa_ssl_chain", cfg.esipa_ssl_chain);
+    cfg.esipa_ssl_groups = j.value("esipa_ssl_groups", cfg.esipa_ssl_groups);
+    cfg.esipa_ssl_strict_sni = j.value("esipa_ssl_strict_sni", cfg.esipa_ssl_strict_sni);
+    if (j.contains("esipa_sni_certs")) {
+        for (const auto &entry : j["esipa_sni_certs"]) {
+            Config::SniCert sni;
+            sni.name = entry.value("name", std::string());
+            sni.cert = entry.value("cert", std::string());
+            sni.key = entry.value("key", std::string());
+            if (sni.name.empty() || sni.cert.empty() || sni.key.empty())
+                throw std::runtime_error("esipa_sni_certs entries need name, cert and key");
+            cfg.esipa_sni_certs.push_back(std::move(sni));
+        }
+    }
     cfg.rest_ip = j.value("rest_ip", cfg.rest_ip);
     cfg.rest_port = j.value("rest_port", cfg.rest_port);
     cfg.eim_id = j.value("eim_id", cfg.eim_id);
+    cfg.eim_id_type = j.value("eim_id_type", cfg.eim_id_type);
+    cfg.eim_fqdn = j.value("eim_fqdn", cfg.eim_fqdn);
+    cfg.eim_tls_trust_cert = j.value("eim_tls_trust_cert", cfg.eim_tls_trust_cert);
+    cfg.smdp_default_address = j.value("smdp_default_address", cfg.smdp_default_address);
     cfg.es9p_ssl_disable = j.value("es9p_ssl_disable", cfg.es9p_ssl_disable);
     cfg.eim_cert = j.value("eim_cert", cfg.eim_cert);
     cfg.eim_key = j.value("eim_key", cfg.eim_key);

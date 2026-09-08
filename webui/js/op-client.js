@@ -38,10 +38,51 @@ const OP = (() => {
   const RESULT_CLASSES = ["pending", "success", "partialSuccess", "failure",
                           "procedureError", "timeout", "aborted"];
 
+  const AUDIT_KINDS = ["unchanged", "changed", "added", "removed"];
+
+  // AuditReport (auditReport [8] of an OrderRecord, report [1] of a
+  // DeviceRecord.lastAudit): the before/after comparison of an audit.
+  function decodeAuditReport(node) {
+    const report = {
+      startedAt: TLV.int(TLV.find(node, 0x80)),
+      status: TLV.str(TLV.find(node, 0x82)),
+      discrepancies: TLV.int(TLV.find(node, 0x83)),
+      checked: TLV.find(node, 0x84) ? TLV.int(TLV.find(node, 0x84)) : 0,
+    };
+    if (TLV.find(node, 0x81)) report.finishedAt = TLV.int(TLV.find(node, 0x81));
+    const steps = TLV.find(node, 0xA5);
+    if (steps) {
+      report.steps = (steps.children || []).map(step => {
+        const out = {
+          facility: TLV.str(TLV.find(step, 0x80)),
+          resourceId: TLV.str(TLV.find(step, 0x81)),
+          status: TLV.str(TLV.find(step, 0x82)),
+        };
+        const rc = TLV.find(step, 0x83);
+        if (rc) out.resultClass = RESULT_CLASSES[TLV.int(rc)] || "unknown";
+        return out;
+      });
+    }
+    const entries = TLV.find(node, 0xA6);
+    if (entries) {
+      report.entries = (entries.children || []).map(entry => {
+        const out = {
+          field: TLV.str(TLV.find(entry, 0x80)),
+          kind: AUDIT_KINDS[TLV.int(TLV.find(entry, 0x81))] || "unchanged",
+        };
+        if (TLV.find(entry, 0x82)) out.before = TLV.str(TLV.find(entry, 0x82));
+        if (TLV.find(entry, 0x83)) out.after = TLV.str(TLV.find(entry, 0x83));
+        if (TLV.find(entry, 0x84)) out.step = TLV.str(TLV.find(entry, 0x84));
+        return out;
+      });
+    }
+    return report;
+  }
+
   function decodeOrder(record) {
     const summary = TLV.find(record, 0xA7);
     const rc = summary ? TLV.find(summary, 0x80) : null;
-    return {
+    const order = {
       resourceId: TLV.str(TLV.find(record, 0x80)),
       facility: TLV.str(TLV.find(record, 0x81)),
       eidValue: TLV.hex(TLV.find(record, 0x82).value),
@@ -51,6 +92,11 @@ const OP = (() => {
       resultDer: TLV.find(record, 0x86) ? TLV.hex(TLV.find(record, 0x86).value) : null,
       resultClass: rc ? (RESULT_CLASSES[TLV.int(rc)] || "unknown") : "pending",
     };
+    const report = TLV.find(record, 0xA8);
+    if (report) order.auditReport = decodeAuditReport(report);
+    const auditId = TLV.find(record, 0x89);
+    if (auditId) order.auditId = TLV.str(auditId);
+    return order;
   }
 
   function decodeStrList(node) {
@@ -114,6 +160,13 @@ const OP = (() => {
     }
     device.euiccType = device.euicc.consumerEuicc
         ? "GSMA_SGP_22 (consumer, IoT emulation)" : "GSMA_SGP_32";
+    const lastAudit = TLV.find(record, 0xA9);
+    if (lastAudit) {
+      device.lastAudit = {
+        resourceId: TLV.str(TLV.find(lastAudit, 0x80)),
+        report: decodeAuditReport(TLV.find(lastAudit, 0xA1)),
+      };
+    }
     return device;
   }
 
@@ -144,12 +197,15 @@ const OP = (() => {
   }
 
   function decodeTraceEntry(node) {
+    // der [7] is a primitive OCTET STRING ('87'); 'A7' is accepted for
+    // robustness against a constructed encoding.
+    const der = TLV.find(node, 0x87) || TLV.find(node, 0xA7);
     const entry = {
       id: TLV.int(TLV.find(node, 0x80)),
       ts: TLV.int(TLV.find(node, 0x81)),
       direction: TLV.str(TLV.find(node, 0x82)),
       name: TLV.str(TLV.find(node, 0x83)),
-      der: TLV.hex(TLV.find(node, 0xA7).value),
+      der: der ? TLV.hex(der.value) : "",
     };
     const grab = (t, key) => {
       const f = TLV.find(node, t);
@@ -468,6 +524,16 @@ const OP = (() => {
     return TLV.make(0x30, ops);
   }
 
+  // AuditRequest ::= SEQUENCE { cardData [0] BOOLEAN DEFAULT TRUE,
+  //                             profiles [1] BOOLEAN DEFAULT TRUE }
+  // (DER: a member equal to its default is omitted)
+  function buildAuditRequest(audit) {
+    const members = [];
+    if (audit && audit.cardData === false) members.push(TLV.makeBool(0x80, false));
+    if (audit && audit.profiles === false) members.push(TLV.makeBool(0x81, false));
+    return TLV.make(0x30, members);
+  }
+
   // Build the operator createOrder payload DER node from the internal order
   // object the page's forms produce ({psmo: [...]}, {download: {...}}, ...).
   function buildPayload(facility, order) {
@@ -490,6 +556,8 @@ const OP = (() => {
       return buildIpaConfigOperation(order.ipaconfig);
     if (facility === "euicc")
       return buildEuiccParams(order.euicc);
+    if (facility === "audit")
+      return buildAuditRequest(order.audit);
     throw new Error("unsupported facility: " + facility);
   }
 
@@ -545,6 +613,8 @@ const OP = (() => {
           orderDer: order.orderDer,
           rawData: order.resultDer,
           orderTree: null, interpretation: null,
+          auditReport: order.auditReport || null,
+          auditId: order.auditId || null,
         };
         try {
           if (order.orderDer)
@@ -568,5 +638,5 @@ const OP = (() => {
 
   return { transact, listOrders, getOrder, createOrder, deleteOrder,
            listDevices, getDevice, setLabel, info, pollEvents, getTrace,
-           buildPayload, adapter };
+           buildPayload, decodeAuditReport, adapter };
 })();

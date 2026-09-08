@@ -17,6 +17,17 @@
 namespace eim {
 namespace esipa {
 
+// eDR tagList for card initialization / refresh: euiccInfo2 (BF22),
+// ipaCapabilities (A8 per SGP.32 v1.2 2.11.1.2 - plus the pre-v1.2 '88'
+// form some cards honor instead; unknown tagList entries are ignored
+// without error, so requesting both is safe), deviceInfo (A9),
+// eumCertificate (A5), euiccCertificate (A6).
+const char *const CARD_INIT_EDR_TAGLIST = "BF22A888A9A5A6";
+// listProfileInfo tagList: iccid, state, spn, name, class + the v1.2
+// fallback/ecall flags (fallbackAttribute 9F26, fallbackAllowed 9F67,
+// ecallIndication 9F7B) so the device page can show them.
+const char *const CARD_INIT_PROFILE_TAGLIST = "5A9F709192959F269F679F7B";
+
 namespace {
 
 using Json = nlohmann::json;
@@ -191,25 +202,16 @@ void capture_profiles_from_outcome(const Json &outcome, const std::string &eid_h
 // data request collecting euiccInfo2, ipaCapabilities, deviceInfo and the
 // certificates, plus a listProfileInfo PSMO for the installed profiles.
 // The card picks these up with its next GetEimPackageRequest polls; the
-// results populate the device page of the web UI.
-// eDR tagList for card initialization / refresh: euiccInfo2 (BF22),
-// ipaCapabilities (A8 per SGP.32 v1.2 2.11.1.2 - plus the pre-v1.2 '88'
-// form some cards honor instead; unknown tagList entries are ignored
-// without error, so requesting both is safe), deviceInfo (A9),
-// eumCertificate (A5), euiccCertificate (A6).
-constexpr const char *CARD_INIT_EDR_TAGLIST = "BF22A888A9A5A6";
-
+// results populate the device page of the web UI. (An audit order re-runs
+// exactly these two collections for a known device, see audit.hpp.)
 void create_card_init_orders(const std::string &eid_hex)
 {
     LOG_NOTICE("Device: scheduling card initialization orders, eID=", eid_hex);
     Json edr_order = Json{{"edr", Json{{"tagList", CARD_INIT_EDR_TAGLIST}}}};
     db::rest_create("edr", eid_hex, edr_order);
-    // listProfileInfo tagList: iccid, state, spn, name, class + the v1.2
-    // fallback/ecall flags (fallbackAttribute 9F26, fallbackAllowed 9F67,
-    // ecallIndication 9F7B) so the device page can show them.
     Json psmo_order = Json{
         {"psmo", Json::array({Json{
-                     {"listProfileInfo", Json{{"tagList", "5A9F709192959F269F679F7B"}}}}})}};
+                     {"listProfileInfo", Json{{"tagList", CARD_INIT_PROFILE_TAGLIST}}}}})}};
     db::rest_create("psmo", eid_hex, psmo_order);
 }
 

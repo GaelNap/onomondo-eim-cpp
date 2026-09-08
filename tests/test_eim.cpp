@@ -945,6 +945,260 @@ static void test_op_channel(int rest_port)
     CHECK(gone.children().empty());
 }
 
+// Audit order over the operator channel: the eIM re-runs the card
+// initialization of the device known from test_card_initialization, the
+// card answers with changed data, and the audit completes with a report of
+// the discrepancies - stored on the order and on the device.
+static void test_audit_order(int rest_port)
+{
+    const char *content_type = "application/x-onomondo-eimop-asn1";
+    httplib::Client client("127.0.0.1", rest_port);
+    auto op_post = [&](const Tlv &request) {
+        Bytes encoded = request.encode();
+        httplib::Result res = client.Post("/op/asn1",
+                                          std::string(encoded.begin(), encoded.end()),
+                                          content_type);
+        CHECK(res && res->status == 200);
+        Bytes body(res->body.begin(), res->body.end());
+        return Tlv::parse_all(body);
+    };
+    auto get_order = [&](const std::string &resource_id) {
+        Tlv got = op_post(Tlv::make(
+            tag::CTX_C1, std::vector<Tlv>{Tlv::make_string(tag::CTX_0, resource_id)}));
+        CHECK(got.children().size() == 1);
+        return got.children().at(0);
+    };
+
+    uint64_t before = events::last_id();
+    // the device populated by test_card_initialization (firmware 147.17.16,
+    // one enabled BICS profile)
+    const std::string eid_hex = "1032547698BADCFEEFCDAB8967452301";
+    Bytes eid = hex_to_binary(eid_hex);
+
+    // createOrder audit with an empty AuditRequest (both steps)
+    Tlv created = op_post(Tlv::make(
+        tag::CTX_C2, std::vector<Tlv>{Tlv::make_string(tag::CTX_0, "audit"),
+                                      Tlv::make(tag::CTX_1, eid),
+                                      Tlv::make(tag::SEQUENCE, std::vector<Tlv>{})}));
+    CHECK(!created.find(tag::CTX_1).has_value());
+    std::optional<Tlv> rid = created.find(tag::CTX_0);
+    CHECK(rid.has_value());
+    if (!rid)
+        return;
+    std::string audit_id = rid->as_string();
+
+    // the fresh audit is pending with two steps that are not started
+    Tlv record = get_order(audit_id);
+    CHECK_EQ(record.get(tag::CTX_1).as_string(), "audit");
+    CHECK_EQ(record.get(tag::CTX_3).as_string(), "new");
+    CHECK(!record.find(tag::CTX_9).has_value()); // the audit is nobody's step
+    Tlv report = record.get(tag::CTX_C8);
+    CHECK_EQ(report.get(tag::CTX_2).as_string(), "pending");
+    CHECK_EQ(report.get(tag::CTX_C5).children().size(), static_cast<size_t>(2));
+    CHECK_EQ(report.get(tag::CTX_C5).children().at(0).get(tag::CTX_0).as_string(), "edr");
+    CHECK_EQ(report.get(tag::CTX_C5).children().at(0).get(tag::CTX_2).as_string(), "new");
+    // the step orders carry the audit id
+    Tlv step = get_order(report.get(tag::CTX_C5).children().at(0).get(tag::CTX_1).as_string());
+    CHECK_EQ(step.get(tag::CTX_1).as_string(), "edr");
+    CHECK_EQ(step.get(tag::CTX_9).as_string(), audit_id);
+    // listOrders filtered by the audit facility lists it
+    Tlv listed = op_post(Tlv::make(
+        tag::CTX_C0, std::vector<Tlv>{Tlv::make_string(tag::CTX_0, "audit")}));
+    bool found = false;
+    for (const Tlv &entry : listed.children())
+        if (entry.get(tag::CTX_0).as_string() == audit_id)
+            found = true;
+    CHECK(found);
+
+    // the card polls: the first step (eUICC data request) is delivered
+    Tlv request =
+        Tlv::make(tag::GetEimPackageRequest, std::vector<Tlv>{Tlv::make(tag::APP_ICCID, eid)});
+    esipa::HandlerResult r1 = esipa::handle_asn1("audit-pid", request);
+    Tlv resp1 = Tlv::parse_all(r1.response);
+    Tlv edr = resp1.get(tag::IpaEuiccDataRequest);
+    CHECK_EQ(binary_to_hex(edr.get(tag::APP_TAG_LIST).value), "BF22A888A9A5A6");
+    CHECK_EQ(get_order(audit_id).get(tag::CTX_3).as_string(), "work");
+
+    // the card reports a newer firmware and less free memory (IMEI unchanged)
+    Bytes resources = encode_tlvs(std::vector<Tlv>{
+        Tlv::make_integer(tag::CTX_1, 12),
+        Tlv::make_integer(tag::CTX_2, 140000),
+        Tlv::make_integer(tag::CTX_3, 6249),
+    });
+    Tlv iot_info = Tlv::make(0xB4, std::vector<Tlv>{Tlv::make(
+        tag::CTX_C0, std::vector<Tlv>{Tlv::make(tag::OCTET_STRING, hex_to_binary("010200"))})});
+    Tlv euicc_info2 = Tlv::make(tag::EUICCInfo2,
+                                std::vector<Tlv>{
+                                    Tlv::make(tag::CTX_3, hex_to_binary("931111")), // 147.17.17
+                                    Tlv::make(tag::CTX_4, resources),
+                                    iot_info,
+                                });
+    Tlv ipa_capabilities = Tlv::make(tag::CTX_C8,
+                                     std::vector<Tlv>{
+                                         Tlv::make(tag::CTX_0, hex_to_binary("0040")),
+                                         Tlv::make(tag::CTX_1, hex_to_binary("0080")),
+                                     });
+    Tlv device_info = Tlv::make(tag::CTX_C9,
+                                std::vector<Tlv>{
+                                    Tlv::make(tag::CTX_0, hex_to_binary("35923271")),
+                                    Tlv::make(tag::CTX_2, hex_to_binary("53292317003676F0")),
+                                });
+    Tlv ipa_euicc_data =
+        Tlv::make(tag::CTX_C0, std::vector<Tlv>{euicc_info2, ipa_capabilities, device_info});
+    Tlv data_response = Tlv::make(
+        tag::ProvideEimPackageResult,
+        std::vector<Tlv>{Tlv::make(tag::IpaEuiccDataResponse, std::vector<Tlv>{ipa_euicc_data})});
+    esipa::HandlerResult r2 = esipa::handle_asn1("audit-pid", data_response);
+    CHECK_EQ(binary_to_hex(r2.response), "BF50023000");
+    // still running: the profiles step is pending
+    CHECK_EQ(get_order(audit_id).get(tag::CTX_3).as_string(), "work");
+
+    // the card polls again: the listProfileInfo step
+    esipa::HandlerResult r3 = esipa::handle_asn1("audit-pid", request);
+    Tlv package_signed =
+        Tlv::parse_all(r3.response).get(tag::EuiccPackageRequest).get(tag::SEQUENCE);
+    CHECK_EQ(package_signed.get(tag::CTX_C0).children().at(0).tag, tag::ProfileInfoListRequest);
+
+    // the BICS profile is now disabled and a second profile appeared
+    Tlv profile1 = Tlv::make(tag::ProfileInfo,
+                             std::vector<Tlv>{
+                                 Tlv::make(tag::APP_ICCID, hex_to_binary("8932042000011444702F")),
+                                 Tlv::make_integer(tag::ProfileState, 0),
+                                 Tlv::make_string(0x91, "BICS"),
+                                 Tlv::make_integer(0x95, 2),
+                             });
+    Tlv profile2 = Tlv::make(tag::ProfileInfo,
+                             std::vector<Tlv>{
+                                 Tlv::make(tag::APP_ICCID, hex_to_binary("8944000000000000001F")),
+                                 Tlv::make_integer(tag::ProfileState, 1),
+                                 Tlv::make_string(0x91, "Onomondo"),
+                                 Tlv::make_integer(0x95, 2),
+                             });
+    Tlv list_result = Tlv::make(
+        tag::ProfileInfoListResponse,
+        std::vector<Tlv>{Tlv::make(tag::CTX_C0, std::vector<Tlv>{profile1, profile2})});
+    Tlv result_data = Tlv::make(tag::SEQUENCE,
+                                std::vector<Tlv>{
+                                    Tlv::make_string(tag::CTX_0, config().eim_id),
+                                    package_signed.get(tag::CTX_1), // counterValue
+                                    package_signed.get(tag::CTX_2), // transactionId
+                                    // seqNumber 2: the card-init result used 1
+                                    Tlv::make_integer(tag::CTX_3, 2),
+                                    Tlv::make(tag::SEQUENCE, std::vector<Tlv>{list_result}),
+                                });
+    Tlv result_signed = Tlv::make(tag::CTX_C0,
+                                  std::vector<Tlv>{
+                                      result_data,
+                                      Tlv::make(tag::APP_SIGNATURE, hex_to_binary("00")),
+                                  });
+    esipa::handle_asn1("audit-pid", Tlv::make(tag::ProvideEimPackageResult,
+                                              std::vector<Tlv>{Tlv::make(
+                                                  tag::EuiccPackageResult,
+                                                  std::vector<Tlv>{result_signed})}));
+
+    // the audit is done: complete, with the discrepancies reported
+    record = get_order(audit_id);
+    CHECK_EQ(record.get(tag::CTX_3).as_string(), "done");
+    CHECK_EQ(record.get(tag::CTX_C7).get(tag::CTX_0).as_integer(), 1); // success
+    report = record.get(tag::CTX_C8);
+    CHECK_EQ(report.get(tag::CTX_2).as_string(), "complete");
+    CHECK(report.find(tag::CTX_1).has_value()); // finishedAt
+    int64_t discrepancies = report.get(tag::CTX_3).as_integer();
+    CHECK(discrepancies >= 4);
+    CHECK(report.get(tag::CTX_4).as_integer() > discrepancies); // unchanged fields too
+    std::vector<Tlv> steps = report.get(tag::CTX_C5).children();
+    CHECK_EQ(steps.size(), static_cast<size_t>(2));
+    for (const Tlv &step : steps) {
+        CHECK_EQ(step.get(tag::CTX_2).as_string(), "done");
+        CHECK_EQ(step.get(tag::CTX_3).as_integer(), 1);
+    }
+    std::string version_kind, imei_kind, state_before, state_after, added_after;
+    for (const Tlv &entry : report.get(tag::CTX_C6).children()) {
+        std::string field = entry.get(tag::CTX_0).as_string();
+        int64_t kind = entry.get(tag::CTX_1).as_integer();
+        if (field == "card.cardVersion") {
+            version_kind = kind == 1 ? "changed" : "?";
+            CHECK_EQ(entry.get(tag::CTX_2).as_string(), "147.17.16");
+            CHECK_EQ(entry.get(tag::CTX_3).as_string(), "147.17.17");
+            CHECK_EQ(entry.get(tag::CTX_4).as_string(), "edr");
+        } else if (field == "card.imei") {
+            imei_kind = kind == 0 ? "unchanged" : "?";
+        } else if (field == "profile[8932042000011444702F].profileState") {
+            CHECK_EQ(kind, 1);
+            state_before = entry.get(tag::CTX_2).as_string();
+            state_after = entry.get(tag::CTX_3).as_string();
+        } else if (field == "profile[8944000000000000001F]") {
+            CHECK_EQ(kind, 2); // added
+            added_after = entry.get(tag::CTX_3).as_string();
+        }
+    }
+    CHECK_EQ(version_kind, "changed");
+    CHECK_EQ(imei_kind, "unchanged");
+    CHECK_EQ(state_before, "enabled");
+    CHECK_EQ(state_after, "disabled");
+    CHECK_EQ(added_after, "Onomondo · enabled");
+
+    // the device page data shows the new values ...
+    std::optional<db::DeviceRow> device = db::device_get(eid_hex);
+    CHECK(device.has_value());
+    if (device) {
+        CHECK_EQ(device->info.value("cardVersion", ""), "147.17.17");
+        CHECK_EQ(device->profiles.size(), static_cast<size_t>(2));
+    }
+    // ... and getDevice carries the last audit with its entries
+    Tlv got_device = op_post(Tlv::make(
+        tag::CTX_C5, std::vector<Tlv>{Tlv::make(tag::CTX_0, eid)}));
+    CHECK(got_device.children().size() == 1);
+    if (got_device.children().size() == 1) {
+        Tlv last_audit = got_device.children().at(0).get(tag::CTX_C9);
+        CHECK_EQ(last_audit.get(tag::CTX_0).as_string(), audit_id);
+        Tlv device_report = last_audit.get(tag::CTX_C1);
+        CHECK_EQ(device_report.get(tag::CTX_3).as_integer(), discrepancies);
+        CHECK(device_report.find(tag::CTX_C6).has_value());
+    }
+    // listDevices carries the summary only
+    Tlv devices = op_post(Tlv::make(tag::CTX_C4, std::vector<Tlv>{}));
+    bool summary_seen = false;
+    for (const Tlv &entry : devices.children()) {
+        if (binary_to_hex(entry.get(tag::CTX_0).value) != eid_hex)
+            continue;
+        Tlv last_audit = entry.get(tag::CTX_C9);
+        Tlv summary = last_audit.get(tag::CTX_C1);
+        CHECK_EQ(summary.get(tag::CTX_2).as_string(), "complete");
+        CHECK(!summary.find(tag::CTX_C6).has_value());
+        summary_seen = true;
+    }
+    CHECK(summary_seen);
+
+    // the audit completion surfaced as an orderState event
+    Tlv polled = op_post(Tlv::make(
+        tag::CTX_C8,
+        std::vector<Tlv>{Tlv::make_integer(tag::CTX_0, static_cast<int64_t>(before)),
+                         Tlv::make_integer(tag::CTX_1, 0)}));
+    bool saw_done = false;
+    for (const Tlv &event : polled.get(tag::CTX_C2).children()) {
+        std::optional<Tlv> event_rid = event.find(tag::CTX_3);
+        std::optional<Tlv> status = event.find(tag::CTX_6);
+        if (event_rid && event_rid->as_string() == audit_id && status &&
+            status->as_string() == "done")
+            saw_done = true;
+    }
+    CHECK(saw_done);
+
+    // a malformed AuditRequest is rejected
+    Tlv bad = op_post(Tlv::make(
+        tag::CTX_C2, std::vector<Tlv>{Tlv::make_string(tag::CTX_0, "audit"),
+                                      Tlv::make(tag::CTX_1, eid),
+                                      Tlv::make(tag::CTX_C0, std::vector<Tlv>{})}));
+    CHECK(!bad.find(tag::CTX_0).has_value());
+    CHECK(bad.find(tag::CTX_1).has_value());
+
+    // deleting the audit order removes it (its steps are done already)
+    Tlv deleted = op_post(Tlv::make(
+        tag::CTX_C3, std::vector<Tlv>{Tlv::make_string(tag::CTX_0, audit_id)}));
+    CHECK(deleted.get(tag::BOOLEAN).value == Bytes{0xFF});
+}
+
 int main()
 {
     Config cfg;
@@ -977,6 +1231,7 @@ int main()
     test_direct_download(esipa_port, rest_port);
     test_events_and_trace(esipa_port, rest_port);
     test_op_channel(rest_port);
+    test_audit_order(rest_port);
 
     esipa_server.stop();
     rest_server.stop();

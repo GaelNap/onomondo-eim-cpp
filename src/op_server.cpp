@@ -6,12 +6,14 @@
 
 #include <httplib.h>
 
+#include "audit.hpp"
 #include "config.hpp"
 #include "db.hpp"
 #include "eim_cfg.hpp"
 #include "esipa_tags.hpp"
 #include "event_bus.hpp"
 #include "logger.hpp"
+#include "rest_utils.hpp"
 #include "tlv.hpp"
 
 namespace eim {
@@ -281,47 +283,11 @@ Tlv utf8(uint32_t t, const std::string &value)
     return Tlv::make_string(t, value);
 }
 
-// Classify the order outcome into the OrderResultSummary result class.
+// The OrderResultSummary result class of the order (shared with the audit
+// module, which classifies its step orders the same way).
 int64_t classify_outcome(const db::RestRow &row)
 {
-    if (row.status != "done")
-        return 0; // pending
-    if (!row.outcome.is_array() || row.outcome.empty())
-        return 3; // failure (done without outcome)
-    int ok = 0, bad = 0;
-    for (const Json &entry : row.outcome) {
-        if (!entry.is_object() || entry.empty()) {
-            bad++;
-            continue;
-        }
-        const std::string key = entry.begin().key();
-        const Json &value = entry.begin().value();
-        if (key == "procedureError") {
-            std::string reason = value.is_string() ? value.get<std::string>() : "";
-            if (reason == "stuckOrder" || reason == "noshowOrder")
-                return 5; // timeout
-            if (reason == "abortedOrder")
-                return 6; // aborted
-            return 4;     // procedureError
-        }
-        bool entry_ok = false;
-        if (value.is_string()) {
-            entry_ok = value == "ok";
-        } else if (value.is_object()) {
-            // e.g. {"profileInstallationResult":{"finalResult":"successResult"}}
-            // or {"euiccDataResult":{"edrResult":"ok"}}
-            for (const auto &member : value.items()) {
-                if (member.value() == "ok" || member.value() == "successResult")
-                    entry_ok = true;
-            }
-        }
-        entry_ok ? ok++ : bad++;
-    }
-    if (bad == 0)
-        return 1; // success
-    if (ok > 0)
-        return 2; // partialSuccess
-    return 3;     // failure
+    return rest_utils::result_class(row.status, row.outcome);
 }
 
 Tlv order_record(const db::RestRow &row)
@@ -346,7 +312,28 @@ Tlv order_record(const db::RestRow &row)
     Tlv summary = Tlv::make(
         tag::CTX_C7, std::vector<Tlv>{Tlv::make_integer(tag::CTX_0, classify_outcome(row))});
     fields.push_back(summary);
+    // auditReport [8]: the before/after comparison of an audit order (a
+    // live step summary while the audit is still running).
+    if (row.facility == "audit")
+        fields.push_back(audit::report_to_asn(tag::CTX_C8, audit::report_from_row(row), true));
+    // auditId [9]: the audit this order is a step of.
+    if (row.order.is_object() && row.order.contains("auditId") && row.order["auditId"].is_string())
+        fields.push_back(utf8(tag::CTX_9, row.order["auditId"].get<std::string>()));
     return Tlv::make(tag::SEQUENCE, fields);
+}
+
+// lastAudit [9] of a DeviceRecord: the last completed audit of the device
+// (listDevices carries the summary only, getDevice the steps and entries).
+std::optional<Tlv> last_audit_field(const db::DeviceRow &device, bool with_details)
+{
+    const Json &last = device.last_audit;
+    if (!last.is_object() || !last.contains("resourceId") || !last["resourceId"].is_string() ||
+        !last.contains("report") || !last["report"].is_object())
+        return std::nullopt;
+    return Tlv::make(tag::CTX_C9,
+                     std::vector<Tlv>{utf8(tag::CTX_0, last["resourceId"].get<std::string>()),
+                                      audit::report_to_asn(tag::CTX_C1, last["report"],
+                                                           with_details)});
 }
 
 Tlv device_record(const db::DeviceRow &device)
@@ -363,6 +350,37 @@ Tlv device_record(const db::DeviceRow &device)
     if (!device.rplmn.empty())
         fields.push_back(Tlv::make(tag::CTX_5, hex_to_binary(device.rplmn)));
     return Tlv::make(tag::SEQUENCE, fields);
+}
+
+// profiles [7] of a DeviceRecord: the installed profiles collected by
+// listProfileInfo (carried by listDevices and getDevice alike).
+std::optional<Tlv> profiles_field(const db::DeviceRow &device)
+{
+    if (!device.profiles.is_array() || device.profiles.empty())
+        return std::nullopt;
+    std::vector<Tlv> profiles;
+    for (const Json &profile : device.profiles) {
+        if (!profile.is_object())
+            continue;
+        std::vector<Tlv> entry;
+        auto add_str = [&](uint32_t t, const char *key) {
+            if (profile.contains(key) && profile[key].is_string())
+                entry.push_back(utf8(t, profile[key].get<std::string>()));
+        };
+        auto add_bool = [&](uint32_t t, const char *key) {
+            if (profile.contains(key) && profile[key].is_boolean() && profile[key].get<bool>())
+                entry.push_back(Tlv::make(t, Bytes{0xFF}));
+        };
+        add_str(tag::CTX_0, "iccid");
+        add_str(tag::CTX_1, "serviceProviderName");
+        add_str(tag::CTX_2, "profileName");
+        add_str(tag::CTX_3, "profileClass");
+        add_str(tag::CTX_4, "profileState");
+        add_bool(tag::CTX_5, "fallbackAttribute");
+        add_bool(tag::CTX_6, "ecallIndication");
+        profiles.push_back(Tlv::make(tag::SEQUENCE, entry));
+    }
+    return Tlv::make(tag::CTX_C7, profiles);
 }
 
 // Full DeviceRecord for getDevice: the base record plus the card detail
@@ -405,32 +423,8 @@ Tlv device_record_full(const db::DeviceRow &device)
         fields.push_back(Tlv::make(tag::CTX_C6, detail));
     }
 
-    if (device.profiles.is_array() && !device.profiles.empty()) {
-        std::vector<Tlv> profiles;
-        for (const Json &profile : device.profiles) {
-            if (!profile.is_object())
-                continue;
-            std::vector<Tlv> entry;
-            auto add_str = [&](uint32_t t, const char *key) {
-                if (profile.contains(key) && profile[key].is_string())
-                    entry.push_back(utf8(t, profile[key].get<std::string>()));
-            };
-            auto add_bool = [&](uint32_t t, const char *key) {
-                if (profile.contains(key) && profile[key].is_boolean() &&
-                    profile[key].get<bool>())
-                    entry.push_back(Tlv::make(t, Bytes{0xFF}));
-            };
-            add_str(tag::CTX_0, "iccid");
-            add_str(tag::CTX_1, "serviceProviderName");
-            add_str(tag::CTX_2, "profileName");
-            add_str(tag::CTX_3, "profileClass");
-            add_str(tag::CTX_4, "profileState");
-            add_bool(tag::CTX_5, "fallbackAttribute");
-            add_bool(tag::CTX_6, "ecallIndication");
-            profiles.push_back(Tlv::make(tag::SEQUENCE, entry));
-        }
-        fields.push_back(Tlv::make(tag::CTX_C7, profiles));
-    }
+    if (std::optional<Tlv> profiles = profiles_field(device))
+        fields.push_back(*profiles);
 
     std::vector<Tlv> euicc;
     if (std::optional<Json> counter = db::euicc_param_get(device.eid_value, "counterValue"))
@@ -452,6 +446,9 @@ Tlv device_record_full(const db::DeviceRow &device)
             euicc.push_back(utf8(tag::CTX_4, algo->get<std::string>()));
     if (!euicc.empty())
         fields.push_back(Tlv::make(tag::CTX_C8, euicc));
+
+    if (std::optional<Tlv> last_audit = last_audit_field(device, true))
+        fields.push_back(*last_audit);
 
     return Tlv::make(tag::SEQUENCE, fields);
 }
@@ -501,7 +498,7 @@ Tlv trace_record(const Json &row)
     return Tlv::make(tag::SEQUENCE, fields);
 }
 
-const char *const FACILITIES[] = {"download", "psmo", "eco", "edr", "euicc", "ipaconfig"};
+const char *const FACILITIES[] = {"download", "psmo", "eco", "edr", "euicc", "ipaconfig", "audit"};
 
 // ---------------------------------------------------------------------------
 // Verb handlers. Each returns the response alternative content TLV (same
@@ -557,12 +554,23 @@ Tlv handle_create_order(const Tlv &request)
     const Tlv &payload = children[2];
 
     std::string error;
-    std::optional<Json> order = order_from_payload(facility->as_string(), payload, error);
-    if (!order)
-        return error_response(error);
-
-    std::optional<std::string> resource_id =
-        db::rest_create(facility->as_string(), binary_to_hex(eid_value->value), *order);
+    std::optional<std::string> resource_id;
+    if (facility->as_string() == "audit") {
+        // An audit order is a container: it snapshots the device record and
+        // spawns the card initialization orders as its steps (audit.hpp).
+        std::optional<audit::Scope> scope = audit::scope_from_payload(payload, error);
+        if (!scope)
+            return error_response(error);
+        resource_id = audit::create(binary_to_hex(eid_value->value), *scope, error);
+        if (!resource_id)
+            return error_response(error);
+    } else {
+        std::optional<Json> order = order_from_payload(facility->as_string(), payload, error);
+        if (!order)
+            return error_response(error);
+        resource_id =
+            db::rest_create(facility->as_string(), binary_to_hex(eid_value->value), *order);
+    }
     if (!resource_id)
         return error_response("cannot create order");
     db::rest_set_order_der(*resource_id, binary_to_hex(payload.encode()));
@@ -586,8 +594,17 @@ Tlv handle_delete_order(const Tlv &request)
 Tlv handle_list_devices()
 {
     std::vector<Tlv> records;
-    for (const db::DeviceRow &device : db::device_list())
-        records.push_back(device_record(device));
+    for (const db::DeviceRow &device : db::device_list()) {
+        Tlv record = device_record(device);
+        // the fleet list carries the installed profiles and the audit
+        // summary (no steps/entries) - enough for the fleet overview
+        std::vector<Tlv> fields = record.children();
+        if (std::optional<Tlv> profiles = profiles_field(device))
+            fields.push_back(*profiles);
+        if (std::optional<Tlv> last_audit = last_audit_field(device, false))
+            fields.push_back(*last_audit);
+        records.push_back(Tlv::make(tag::SEQUENCE, fields));
+    }
     return Tlv::make(tag::CTX_C4, records);
 }
 

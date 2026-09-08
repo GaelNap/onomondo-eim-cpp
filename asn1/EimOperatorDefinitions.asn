@@ -26,6 +26,8 @@ EimOperatorRequest ::= CHOICE {
     --             OperationList [1], see the vendor IPAe configuration
     --             module) - delivered verbatim inside the signed request
     --   euicc:    SEQUENCE OF EuiccParamOp (local eIM parameter store)
+    --   audit:    AuditRequest - re-run the card initialization of a known
+    --             device and report the discrepancies (see below)
     payload   ANY
   },
   deleteOrder    [3] SEQUENCE { resourceId UTF8String },
@@ -57,7 +59,7 @@ EimOperatorResponse ::= CHOICE {
   getTrace       [9] SEQUENCE OF TraceEntry
 }
 
-Facility ::= UTF8String -- psmo|eco|edr|download|ipaconfig|euicc|custom
+Facility ::= UTF8String -- psmo|eco|edr|download|ipaconfig|euicc|audit
 
 OrderRecord ::= SEQUENCE {
   resourceId  [0] UTF8String,
@@ -67,7 +69,9 @@ OrderRecord ::= SEQUENCE {
   timestamp   [4] INTEGER,
   orderDer    [5] OCTET STRING OPTIONAL, -- the created payload DER
   resultDer   [6] OCTET STRING OPTIONAL, -- last ESipa message for the order
-  resultSummary [7] OrderResultSummary OPTIONAL
+  resultSummary [7] OrderResultSummary OPTIONAL,
+  auditReport [8] AuditReport OPTIONAL,  -- audit facility only (with details)
+  auditId     [9] UTF8String OPTIONAL    -- set on the step orders of an audit
 }
 
 OrderResultSummary ::= SEQUENCE {
@@ -87,10 +91,63 @@ DeviceRecord ::= SEQUENCE {
   lastSeen  [3] INTEGER,
   lastEvent [4] UTF8String OPTIONAL,
   rplmn     [5] OCTET STRING OPTIONAL,
-  -- The card detail below is only filled in for getDevice (not listDevices).
+  -- The card detail (info, euicc) is only filled in for getDevice; the
+  -- installed profiles and the audit summary are carried by listDevices too.
   info      [6] DeviceCardInfo OPTIONAL,
   profiles  [7] SEQUENCE OF ProfileRecord OPTIONAL,
-  euicc     [8] EuiccAssociation OPTIONAL
+  euicc     [8] EuiccAssociation OPTIONAL,
+  -- The last completed audit of the device: listDevices carries the
+  -- report summary only, getDevice the steps and entries as well.
+  lastAudit [9] SEQUENCE { resourceId [0] UTF8String,
+                           report     [1] AuditReport } OPTIONAL
+}
+
+-- Audit ("audit" facility): the eIM re-runs the card initialization of a
+-- device it already knows - the eUICC data request (euiccInfo2,
+-- ipaCapabilities, deviceInfo, certificates) and the listProfileInfo PSMO
+-- (installed profiles) - as step orders of the audit, and reports every
+-- discrepancy between the device record before the audit and what the
+-- card reports now. The audit order itself never travels to the card.
+-- An absent member re-runs the step (DEFAULT TRUE); an empty scope is
+-- rejected.
+AuditRequest ::= SEQUENCE {
+  cardData [0] BOOLEAN DEFAULT TRUE, -- eUICC data request step (edr)
+  profiles [1] BOOLEAN DEFAULT TRUE  -- listProfileInfo step (psmo)
+}
+
+AuditReport ::= SEQUENCE {
+  startedAt     [0] INTEGER,          -- unix time of the audit order creation
+  finishedAt    [1] INTEGER OPTIONAL, -- absent while the audit is running
+  status        [2] UTF8String,       -- pending|complete|partial|failed
+  discrepancies [3] INTEGER,          -- entries whose kind is not unchanged
+  checked       [4] INTEGER,          -- entries compared
+  steps         [5] SEQUENCE OF AuditStep OPTIONAL,  -- omitted in listDevices
+  entries       [6] SEQUENCE OF AuditEntry OPTIONAL  -- omitted in listDevices
+}
+
+-- One step order of the audit and how it ended (a step removed by the
+-- operator before it ran is reported with status deleted / aborted).
+AuditStep ::= SEQUENCE {
+  facility    [0] Facility,   -- edr | psmo
+  resourceId  [1] UTF8String,
+  status      [2] UTF8String, -- new|work|done|deleted
+  resultClass [3] ResultClass OPTIONAL
+}
+
+-- One audited field. Fields are named by their origin:
+--   card.<member>        device.info member (eUICC data request), e.g.
+--                        card.cardVersion, card.imei, card.freeNonVolatileMemory
+--   euicc.<member>       signing key learned from the certificates
+--   device.rplmn         last registered PLMN reported with the polls
+--   profile[<iccid>].<member>  ProfileInfo member of an installed profile
+--   profile[<iccid>]     a profile that appeared (added) or disappeared
+--                        (removed) - the value is a one-line summary
+AuditEntry ::= SEQUENCE {
+  field  [0] UTF8String,
+  kind   [1] INTEGER { unchanged(0), changed(1), added(2), removed(3) },
+  before [2] UTF8String OPTIONAL, -- value on record before the audit
+  after  [3] UTF8String OPTIONAL, -- value reported by the card
+  step   [4] Facility OPTIONAL    -- the step that (re)collected the field
 }
 
 -- Card data collected by the card initialization orders (eUICC data
@@ -153,6 +210,8 @@ Event ::= SEQUENCE {
   id         [0] INTEGER,
   ts         [1] INTEGER,
   kind       [2] UTF8String, -- orderState|deviceSeen|esipaRx|esipaTx|es9pTx
+                             -- (an audit completes with an orderState event
+                             -- of facility audit and status done)
   resourceId [3] UTF8String OPTIONAL,
   facility   [4] UTF8String OPTIONAL,
   eidValue   [5] UTF8String OPTIONAL, -- hex

@@ -64,6 +64,13 @@ std::optional<RestRow> rest_lookup(const std::string &resource_id, const std::st
 
 // Store the operator-submitted order payload DER (hex) for a rest row.
 void rest_set_order_der(const std::string &resource_id, const std::string &order_der_hex);
+// Replace the order JSON of a rest row (used to link an audit to its steps).
+bool rest_update_order(const std::string &resource_id, const Json &order);
+// Set the status of a rest row (new/work/done) together with its outcome
+// and debug info. Publishes the orderState event and drives the audit the
+// order may belong to (audit::on_order_status).
+bool rest_set_status(const std::string &resource_id, const std::string &status,
+                     const Json &outcome, const std::string &debuginfo);
 // Delete a REST resource. Returns true when deleted, false when absent.
 bool rest_delete(const std::string &resource_id, const std::string &facility);
 // List the resource identifiers of currently present REST resources.
@@ -86,6 +93,9 @@ bool work_finish(const std::string &pid, const Json &outcome, const std::string 
 
 // -- euicc functions --
 
+// Create the eUICC master data entry of an EID unless it exists already
+// (rest_create does this implicitly for every order).
+void euicc_ensure(const std::string &eid_value);
 // Get an incremented counterValue (and persist it).
 std::optional<long> euicc_counter_tick(const std::string &eid_value);
 // Get an eUICC parameter by name (counterValue, consumerEuicc,
@@ -105,6 +115,19 @@ struct DeviceRow {
     std::string rplmn; // hex, MCC/MNC of the last registered PLMN (if reported)
     Json info;         // parsed card data (euiccInfo2, deviceInfo, ipaCapabilities, ...)
     Json profiles;     // installed profiles (from listProfileInfo results)
+    Json last_audit;   // last completed audit: {"resourceId", "report"} (see audit.hpp)
+};
+
+// Scoped database lock: a sequence of database operations that must not be
+// interleaved with the work of another thread (e.g. creating an audit order
+// and its child orders) holds one of these. The lock is recursive, so the
+// individual db functions may be called while it is held.
+class Guard {
+public:
+    Guard();
+    ~Guard();
+    Guard(const Guard &) = delete;
+    Guard &operator=(const Guard &) = delete;
 };
 
 // Record ESipa activity of an eUICC: updates lastSeen/lastEvent (and the
@@ -146,6 +169,8 @@ bool device_update_info(const std::string &eid_value, const Json &patch);
 bool device_set_profiles(const std::string &eid_value, const Json &profiles);
 // Set the custom label of the device.
 bool device_set_label(const std::string &eid_value, const std::string &label);
+// Store the last completed audit of the device ({"resourceId", "report"}).
+bool device_set_last_audit(const std::string &eid_value, const Json &last_audit);
 std::optional<DeviceRow> device_get(const std::string &eid_value);
 std::vector<DeviceRow> device_list();
 

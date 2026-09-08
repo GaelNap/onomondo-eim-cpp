@@ -26,7 +26,9 @@ uses the JSON function bindings (see also GSMA SGP.22, section 6.5).
 ### Operator ASN.1 channel
 
 The operator channel (`POST /op/asn1`) is a custom DER interface used by the eIM operator to manage a fleet of
-eUICCs: orders (as SGP.32 v1.2 payloads, verbatim), devices, live events and the protocol trace. A command line
+eUICCs: orders (as SGP.32 v1.2 payloads, verbatim), devices, live events and the protocol trace. An **audit**
+order re-runs the card initialization of a known device (eUICC data request + listProfileInfo) and reports every
+discrepancy between the record and what the card reports now; the report stays on the device. A command line
 client is included (`build/eimopctl`). See [doc/operator_api.md](doc/operator_api.md).
 
 The former JSON REST API is deprecated and disabled by default (`rest_json_enable`); it will be removed in the
@@ -34,10 +36,12 @@ next release.
 
 ### Web UI
 
-A browser based UI (served at `http://127.0.0.1:8080/ui` by default) to manage the device fleet, create
-PSMO/eCO/eDR/download and custom (applet configuration) orders, and follow live states and results: the UI
-long-polls the operator event stream, shows a live protocol timeline (every ESipa/ES9+ message with its DER and
-ASN.1 tree) and talks to the eIM exclusively over the operator ASN.1 channel. (see also [Web UI](doc/webui.md))
+A browser based operator console (served at `http://127.0.0.1:8080/ui` by default), styled after the comXplorer
+trace analyzer (dark workspace, tab bar, side panel with activity cards, filterable one-line rows that unfold to
+the hex dump and ASN.1 table of every message), to manage the device fleet, create PSMO/eCO/eDR/download, custom
+(applet configuration) and audit orders, and follow live states and results: the UI long-polls the operator event
+stream, marks the values an audit found changed on the device page, shows a live protocol timeline and talks to
+the eIM exclusively over the operator ASN.1 channel. (see also [Web UI](doc/webui.md))
 
 `contrib/run_demo.sh` starts the eIM and opens the UI as a desktop app window (Chromium `--app` mode) or in the
 default browser.

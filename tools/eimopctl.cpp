@@ -39,6 +39,9 @@ void usage()
         "  list-devices                    list known devices\n"
         "  get-device EID                  show one device\n"
         "  set-label EID LABEL             set a device label\n"
+        "  audit EID [card-data|profiles]  audit a device: re-run the card\n"
+        "                                  initialization (both steps by default)\n"
+        "                                  and report the discrepancies\n"
         "  info                            eIM identity + provisioning DER blobs\n"
         "  poll [SINCE_ID [WAIT_MS]]       long-poll the live event stream\n"
         "  watch                           poll forever, printing events\n"
@@ -89,6 +92,55 @@ Tlv transact(httplib::Client &client, const Tlv &request)
     return response;
 }
 
+const char *audit_kind_name(int64_t kind)
+{
+    switch (kind) {
+    case 0: return "unchanged";
+    case 1: return "CHANGED";
+    case 2: return "ADDED";
+    case 3: return "REMOVED";
+    default: return "?";
+    }
+}
+
+// Print an AuditReport (auditReport [8] of an OrderRecord / lastAudit [9]
+// of a DeviceRecord).
+void print_audit_report(const Tlv &report, const char *indent)
+{
+    std::string status = report.find(tag::CTX_2) ? report.find(tag::CTX_2)->as_string() : "?";
+    int64_t discrepancies = report.find(tag::CTX_3) ? report.find(tag::CTX_3)->as_integer() : 0;
+    int64_t checked = report.find(tag::CTX_4) ? report.find(tag::CTX_4)->as_integer() : 0;
+    printf("%saudit: %s, %lld discrepancies in %lld fields", indent, status.c_str(),
+           static_cast<long long>(discrepancies), static_cast<long long>(checked));
+    if (std::optional<Tlv> started = report.find(tag::CTX_0))
+        printf(", started %s", fmt_time(started->as_integer()).c_str());
+    if (std::optional<Tlv> finished = report.find(tag::CTX_1))
+        printf(", finished %s", fmt_time(finished->as_integer()).c_str());
+    printf("\n");
+    if (std::optional<Tlv> steps = report.find(tag::CTX_C5)) {
+        for (const Tlv &step : steps->children()) {
+            std::string rc = step.find(tag::CTX_3)
+                                 ? result_class_name(step.find(tag::CTX_3)->as_integer())
+                                 : "-";
+            printf("%s  step %-5s %-36s  %-6s  %s\n", indent,
+                   step.find(tag::CTX_0)->as_string().c_str(),
+                   step.find(tag::CTX_1)->as_string().c_str(),
+                   step.find(tag::CTX_2)->as_string().c_str(), rc.c_str());
+        }
+    }
+    if (std::optional<Tlv> entries = report.find(tag::CTX_C6)) {
+        for (const Tlv &entry : entries->children()) {
+            int64_t kind = entry.find(tag::CTX_1) ? entry.find(tag::CTX_1)->as_integer() : 0;
+            if (kind == 0)
+                continue; // unchanged fields are not listed
+            std::string before = entry.find(tag::CTX_2) ? entry.find(tag::CTX_2)->as_string() : "-";
+            std::string after = entry.find(tag::CTX_3) ? entry.find(tag::CTX_3)->as_string() : "-";
+            printf("%s  %-9s %-40s  %s  ->  %s\n", indent, audit_kind_name(kind),
+                   entry.find(tag::CTX_0)->as_string().c_str(), before.c_str(), after.c_str());
+        }
+    }
+}
+
 void print_order(const Tlv &record, bool full)
 {
     std::string resource_id = record.find(tag::CTX_0)->as_string();
@@ -108,6 +160,8 @@ void print_order(const Tlv &record, bool full)
         printf("  order DER:  %s\n", binary_to_hex(der->value).c_str());
     if (std::optional<Tlv> der = record.find(tag::CTX_6))
         printf("  result DER: %s\n", binary_to_hex(der->value).c_str());
+    if (std::optional<Tlv> report = record.find(tag::CTX_C8))
+        print_audit_report(*report, "  ");
 }
 
 void print_device(const Tlv &record)
@@ -122,6 +176,12 @@ void print_device(const Tlv &record)
     printf("%s  last %s  %-16s  rPLMN %-6s  %s\n", eid.c_str(),
            fmt_time(last_seen).c_str(), last_event.c_str(),
            rplmn.empty() ? "-" : rplmn.c_str(), label.c_str());
+    if (std::optional<Tlv> last_audit = record.find(tag::CTX_C9)) {
+        if (std::optional<Tlv> report = last_audit->find(tag::CTX_C1)) {
+            printf("  last audit %s\n", last_audit->find(tag::CTX_0)->as_string().c_str());
+            print_audit_report(*report, "  ");
+        }
+    }
 }
 
 void print_event(const Tlv &event)
@@ -256,6 +316,26 @@ int run(int argc, char **argv)
                               std::vector<Tlv>{Tlv::make(tag::CTX_0, hex_to_binary(args[0])),
                                                Tlv::make_string(tag::CTX_1, args[1])}));
         printf("%s\n", response.find(tag::BOOLEAN)->value == Bytes{0xFF} ? "ok" : "not found");
+    } else if (command == "audit") {
+        if (args.empty() || args.size() > 2) { usage(); return 2; }
+        // AuditRequest ::= SEQUENCE { cardData [0] BOOLEAN DEFAULT TRUE,
+        //                             profiles [1] BOOLEAN DEFAULT TRUE }
+        std::vector<Tlv> scope;
+        if (args.size() == 2 && args[1] == "card-data")
+            scope.push_back(Tlv::make(tag::CTX_1, Bytes{0x00}));
+        else if (args.size() == 2 && args[1] == "profiles")
+            scope.push_back(Tlv::make(tag::CTX_0, Bytes{0x00}));
+        else if (args.size() == 2) { usage(); return 2; }
+        Tlv response = transact(
+            client, Tlv::make(tag::CTX_C2,
+                              std::vector<Tlv>{Tlv::make_string(tag::CTX_0, "audit"),
+                                               Tlv::make(tag::CTX_1, hex_to_binary(args[0])),
+                                               Tlv::make(tag::SEQUENCE, scope)}));
+        if (std::optional<Tlv> error = response.find(tag::CTX_1)) {
+            fprintf(stderr, "error: %s\n", error->as_string().c_str());
+            return 1;
+        }
+        printf("%s\n", response.find(tag::CTX_0)->as_string().c_str());
     } else if (command == "info") {
         Tlv response = transact(client, Tlv::make(tag::CTX_C7, std::vector<Tlv>{}));
         printf("eimId:      %s\n", response.find(tag::CTX_0)->as_string().c_str());

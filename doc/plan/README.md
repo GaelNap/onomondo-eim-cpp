@@ -51,6 +51,13 @@ Implemented on `claude/sgp32v1-2-ASN1` (all builds green, ctest 8/8 incl. the
   web UI runs entirely on DER with live event-driven updates and a live
   protocol timeline; desktop delivery via `contrib/run_demo.sh`
   (Chromium `--app` window). A native webview wrapper remains optional.
+* **M7 follow-up** done — the web UI restyled after the comXplorer trace
+  analyzer (tab bar, side panel with activity cards, stat tiles, filterable
+  one-line rows unfolding to hex dump + ASN.1 table, live DER payload
+  preview), and the **audit facility** (`audit` orders re-run the card
+  initialization of a known device as step orders and report every
+  discrepancy; `AuditReport` on the operator channel, `lastAudit` on the
+  device, `eimopctl audit`, device-page markers, demo-mode simulation).
 * **M1b, M8 (BF7F bridge, signature-verification-on), M9** remain — they
   need the physical PC/SC rig and the real card.
 

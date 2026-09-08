@@ -21,6 +21,7 @@ add_library(eim_core STATIC
     src/asn1_interp.cpp
     src/config.cpp
     src/db.cpp
+    src/audit.cpp
     src/event_bus.cpp
     src/op_server.cpp
     src/crypto_utils.cpp

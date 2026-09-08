@@ -44,8 +44,52 @@ IS the DER the eIM later wraps and signs onto the ESipa wire:
 | download  | `ProfileDownloadData` wrapped as on the wire (explicit `A0`; activation code or contactDefaultSmdp; SM-DS and confirmation-code-protected codes are rejected) |
 | ipaconfig | vendor `IpaConfigOperation` (`A0` read list / `A1` write list) - passed through verbatim into the signed IpaConfigRequest (this is the "custom order" mechanism) |
 | euicc     | `SEQUENCE OF EuiccParamOp` - the local eIM parameter store (replay counter, association token, signing key, ...) |
+| audit     | `AuditRequest` - `SEQUENCE { cardData [0] BOOLEAN DEFAULT TRUE, profiles [1] BOOLEAN DEFAULT TRUE }`; an empty SEQUENCE (`30 00`) audits everything |
 
 Example: a psmo getRAT order payload is `A0 02 A6 00`.
+
+## Audit orders
+
+An audit re-runs the card initialization of a device the eIM already knows
+- the eUICC data request (euiccInfo2, ipaCapabilities, deviceInfo,
+certificates) and the listProfileInfo PSMO (installed profiles) - and
+reports every discrepancy between the device record before the audit and
+what the card reports now.
+
+* `createOrder` with facility `audit` snapshots the device record and
+  creates one **step order** per scope member: a regular `edr` order and a
+  regular `psmo` (listProfileInfo) order for the same EID. The step orders
+  carry `auditId [9]` in their `OrderRecord`; the audit order itself is a
+  container that never travels to the card and is not subject to the
+  stuck/noshow timeouts - it follows its steps.
+* The audit is `new` until the first step reaches the card (`work`), and
+  `done` once the last step finished (a step deleted by the operator counts
+  as an aborted step). Completion publishes an `orderState` event of
+  facility `audit` and status `done`.
+* `getOrder`/`listOrders` return the audit's `OrderRecord` with
+  `auditReport [8]` (`AuditReport`): `startedAt`, `finishedAt`, `status`
+  (`pending` while running, then `complete` / `partial` / `failed`
+  depending on how many steps succeeded), the number of `discrepancies`,
+  the number of `checked` fields, the `steps` (facility, resourceId,
+  status, result class) and the `entries`. Each `AuditEntry` names one
+  compared field, its `kind` (`unchanged(0)`, `changed(1)`, `added(2)`,
+  `removed(3)`), the value on record `before` the audit, the value reported
+  by the card `after` it, and the `step` that collected it.
+* Fields are named by their origin: `card.<member>` for the `device.info`
+  members collected by the eUICC data request (e.g. `card.cardVersion`,
+  `card.imei`, `card.freeNonVolatileMemory`, `card.ipaFeatures`,
+  `card.euiccInfo2` - the raw DER), `euicc.signAlgo` / `euicc.signPubKey`
+  for the signing key learned from the certificates, `device.rplmn` for
+  the last registered PLMN reported with the polls, and
+  `profile[<iccid>].<member>` for every `ProfileInfo` member of an
+  installed profile. A profile that appeared or disappeared is a single
+  `profile[<iccid>]` entry (added/removed) whose value is a one-line
+  summary. The eIM's own replay counter and association token are not
+  audited (the steps themselves advance them).
+* The last completed report is stored on the device: `getDevice` returns
+  `lastAudit [9]` (resourceId + the full report), `listDevices` the same
+  with the report summary only (no steps/entries). `listDevices` also
+  carries the installed profiles now.
 
 ## Events and trace
 
@@ -68,8 +112,10 @@ eimopctl [-s host:port] <command> [args]
 eimopctl info
 eimopctl create-order psmo 89049032... A002A600      # getRAT
 eimopctl create-order download 89049032... A01A8018313.... # activation code
+eimopctl audit 89049032... [card-data|profiles]      # audit a device (both steps by default)
 eimopctl list-orders
-eimopctl get-order <resourceId>
+eimopctl get-order <resourceId>                      # prints the audit report of an audit order
+eimopctl get-device 89049032...                      # incl. the last audit of the device
 eimopctl watch                                       # live event stream
 eimopctl trace [<resourceId>]
 ```

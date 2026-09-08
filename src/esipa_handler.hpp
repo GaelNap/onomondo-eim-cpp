@@ -34,6 +34,13 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// tagLists of the two card initialization orders queued for an unknown
+// eUICC (also the steps of an audit order, see audit.hpp): the eUICC data
+// request collecting euiccInfo2, ipaCapabilities, deviceInfo and the
+// certificates, and the listProfileInfo PSMO collecting the profiles.
+extern const char *const CARD_INIT_EDR_TAGLIST;
+extern const char *const CARD_INIT_PROFILE_TAGLIST;
+
 // Handle a decoded EsipaMessageFromIpaToEim. "pid" identifies the client
 // connection (it takes the role of the Erlang process id as work item key).
 // Throws HandlerError (or std::runtime_error for malformed input) on

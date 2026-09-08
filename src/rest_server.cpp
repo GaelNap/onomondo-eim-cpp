@@ -231,6 +231,7 @@ Json device_to_json(const db::DeviceRow &device)
         {"rplmn", device.rplmn},
         {"info", device.info},
         {"profiles", device.profiles},
+        {"lastAudit", device.last_audit},
     };
     Json plmn = decode_rplmn(device.rplmn);
     if (!plmn.is_null())

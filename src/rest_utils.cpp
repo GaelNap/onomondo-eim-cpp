@@ -1579,6 +1579,60 @@ Json cancelSessionResponse_to_outcome(bool ok)
     return Json::array({Json{{"cancelSessionResult", "undefinedError"}}});
 }
 
+int64_t result_class(const std::string &status, const Json &outcome)
+{
+    if (status != "done")
+        return 0; // pending
+    if (!outcome.is_array() || outcome.empty())
+        return 3; // failure (done without outcome)
+    int ok = 0, bad = 0;
+    for (const Json &entry : outcome) {
+        if (!entry.is_object() || entry.empty()) {
+            bad++;
+            continue;
+        }
+        auto first = entry.begin();
+        const std::string key = first.key();
+        const Json &value = first.value();
+        if (key == "procedureError") {
+            std::string reason = value.is_string() ? value.get<std::string>() : "";
+            if (reason == "stuckOrder" || reason == "noshowOrder")
+                return 5; // timeout
+            if (reason == "abortedOrder")
+                return 6; // aborted
+            return 4;     // procedureError
+        }
+        bool entry_ok = false;
+        if (value.is_string()) {
+            entry_ok = value == "ok";
+        } else if (value.is_object()) {
+            // e.g. {"profileInstallationResult":{"finalResult":"successResult"}}
+            // or {"euiccDataResult":{"edrResult":"ok"}}; an audit report is
+            // successful when all of its steps were.
+            if (key == "auditReport") {
+                std::string audit_status = value.value("status", "");
+                if (audit_status == "complete")
+                    entry_ok = true;
+                else if (audit_status == "partial") {
+                    ok++;
+                    bad++;
+                    continue;
+                }
+            }
+            for (auto member = value.begin(); member != value.end(); ++member) {
+                if (*member == "ok" || *member == "successResult")
+                    entry_ok = true;
+            }
+        }
+        entry_ok ? ok++ : bad++;
+    }
+    if (bad == 0)
+        return 1; // success
+    if (ok > 0)
+        return 2; // partialSuccess
+    return 3;     // failure
+}
+
 Json ipaEuiccDataResponse_to_outcome(const Tlv &response_alt)
 {
     if (response_alt.tag == tag::CTX_C0 /* ipaEuiccData */) {

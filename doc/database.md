@@ -2,8 +2,9 @@ Database
 --------
 
 To keep state, onomondo-eim uses an SQLite database. The database file is automatically created on the first startup
-(location configurable via `db_path`, default `db/onomondo_eim.db`). The database contains three tables: `rest`,
-`work` and `euicc`.
+(location configurable via `db_path`, default `db/onomondo_eim.db`). The database contains the tables `rest`,
+`work`, `euicc`, `device`, `pending_package` and `trace`; the schema version is kept in `PRAGMA user_version`
+(currently 5) and older databases are migrated in place at startup.
 
 ### `rest` Table
 
@@ -20,6 +21,13 @@ interface.
 * `timestamp`: unix-timestamp of when the last `status` change occurred
 * `outcome`: the `outcome` of the execution of the `order` (JSON)
 * `debuginfo`: additional debug information, usually contains the last message seen on ESipa (for debug purpose only)
+* `orderDer`: the order payload DER (hex) as submitted on the operator channel
+
+An `audit` order (see `doc/operator_api.md`) is a container: its `orderJson` holds the scope, the snapshot of the
+device record taken at creation (`before`) and its `steps` (the resourceIds of the `edr`/`psmo` orders it
+spawned, which carry an `auditId` member in their own `orderJson`). It is never handed out to the card and is not
+subject to the stuck/noshow timeouts; it is finished by the database status hook once its last step finished,
+with the audit report (`{"auditReport": {...}}`) as `outcome`.
 
 Example: displaying the contents of the `rest` table with the sqlite3 command line tool
 ```
@@ -99,6 +107,14 @@ As already mentioned, the eIM will automatically collect the information needed 
 process begins with the first appearance of a new eID on the REST API. This means that the eIM will automatically
 create an entry for a new eUICC only as a consequence of REAT API operations. ESipa requests from an unknown eID
 will have no effect.
+
+### `device` Table
+
+The `device` table stores everything the eIM learns about a device from the ESipa traffic: `eidValue`, the custom
+`label`, `firstSeen`/`lastSeen`/`lastEvent`, the last registered PLMN (`rplmn`), the parsed card data collected by
+the card initialization (`info`, JSON), the installed profiles (`profiles`, JSON) and the last completed audit of
+the device (`lastAudit`, JSON `{"resourceId", "report"}` - kept here so the device page can still highlight the
+discrepancies after the audit order itself expired).
 
 ### Restart Behavior
 

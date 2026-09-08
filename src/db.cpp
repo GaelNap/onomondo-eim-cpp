@@ -15,6 +15,7 @@
 
 #include <sqlite3.h>
 
+#include "audit.hpp"
 #include "config.hpp"
 #include "event_bus.hpp"
 #include "logger.hpp"
@@ -103,31 +104,44 @@ Json parse_json_or(const std::string &text, const Json &fallback)
     return parsed;
 }
 
+} // namespace
+
 // Set the status of an item in the rest table.
 bool rest_set_status(const std::string &resource_id, const std::string &status,
                      const Json &outcome, const std::string &debuginfo)
 {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
     std::string facility, eid_value;
+    Json order;
     {
-        Stmt info("SELECT facility, eidValue FROM rest WHERE resourceId=?1");
+        Stmt info("SELECT facility, eidValue, orderJson FROM rest WHERE resourceId=?1");
         info.bind(1, resource_id);
         if (info.step()) {
             facility = info.column_text(0);
             eid_value = info.column_text(1);
+            order = parse_json_or(info.column_text(2), Json());
         }
     }
-    Stmt stmt("UPDATE rest SET status=?1, timestamp=?2, outcome=?3, debuginfo=?4 "
-              "WHERE resourceId=?5");
-    stmt.bind(1, status).bind(2, now_seconds()).bind(3, outcome.dump()).bind(4, debuginfo).bind(5, resource_id);
-    stmt.step();
-    bool changed = sqlite3_changes(g_db) == 1;
-    if (changed)
+    bool changed = false;
+    {
+        Stmt stmt("UPDATE rest SET status=?1, timestamp=?2, outcome=?3, debuginfo=?4 "
+                  "WHERE resourceId=?5");
+        stmt.bind(1, status).bind(2, now_seconds()).bind(3, outcome.dump()).bind(4, debuginfo).bind(5, resource_id);
+        stmt.step();
+        changed = sqlite3_changes(g_db) == 1;
+    }
+    if (changed) {
         events::publish("orderState", Json{{"resourceId", resource_id},
                                            {"facility", facility},
                                            {"eidValue", eid_value},
                                            {"status", status}});
+        // An order that belongs to an audit advances the audit.
+        audit::on_order_status(resource_id, facility, status, order);
+    }
     return changed;
 }
+
+namespace {
 
 // Create a new eUICC master data entry unless it already exists.
 void euicc_create_if_not_exist(const std::string &eid_value)
@@ -157,7 +171,9 @@ void mark_stuck(long timeout)
         // Per-facility timeout: a direct download legitimately waits on a
         // card + SM-DP+ round trip and uses the (longer) download timeout;
         // everything else uses the generic stuck timeout.
-        Stmt stmt("SELECT resourceId FROM rest WHERE status='work' AND "
+        // An audit order is never delivered itself: its lifecycle follows
+        // its step orders, which are subject to the timeouts.
+        Stmt stmt("SELECT resourceId FROM rest WHERE status='work' AND facility!='audit' AND "
                   "((facility='download' AND ?1 - timestamp > ?3) OR "
                   " (facility!='download' AND ?1 - timestamp > ?2))");
         stmt.bind(1, now).bind(2, timeout).bind(3, config().rest_timeout_download);
@@ -181,7 +197,8 @@ void mark_noshow(long timeout)
     long now = now_seconds();
     std::vector<std::string> noshow;
     {
-        Stmt stmt("SELECT resourceId FROM rest WHERE status='new' AND ?1 - timestamp > ?2");
+        Stmt stmt("SELECT resourceId FROM rest WHERE status='new' AND facility!='audit' AND "
+                  "?1 - timestamp > ?2");
         stmt.bind(1, now).bind(2, timeout);
         while (stmt.step())
             noshow.push_back(stmt.column_text(0));
@@ -250,7 +267,7 @@ void timer_loop()
 
 // Current schema version, stored in PRAGMA user_version. Bump together
 // with a new case in migrate_schema().
-constexpr int SCHEMA_VERSION = 4;
+constexpr int SCHEMA_VERSION = 5;
 
 static int get_user_version()
 {
@@ -320,6 +337,20 @@ static void migrate_schema()
         if (!has_der)
             exec("ALTER TABLE rest ADD COLUMN orderDer TEXT NOT NULL DEFAULT ''");
     }
+    if (version < 5) {
+        // v5 (audit orders): the last completed audit report of a device
+        // (JSON {"resourceId", "report"}), kept on the device so the device
+        // page can highlight discrepancies after the audit order expired.
+        bool has_audit = false;
+        {
+            Stmt stmt("SELECT COUNT(*) FROM pragma_table_info('device') "
+                      "WHERE name='lastAudit'");
+            if (stmt.step())
+                has_audit = stmt.column_long(0) != 0;
+        }
+        if (!has_audit)
+            exec("ALTER TABLE device ADD COLUMN lastAudit TEXT NOT NULL DEFAULT ''");
+    }
     if (version != SCHEMA_VERSION) {
         exec("PRAGMA user_version = " + std::to_string(SCHEMA_VERSION));
         LOG_NOTICE("    database schema migrated: version ", version, " -> ", SCHEMA_VERSION);
@@ -378,7 +409,8 @@ void init(const std::string &db_path)
          " lastEvent TEXT NOT NULL DEFAULT '',"
          " rplmn TEXT NOT NULL DEFAULT '',"
          " info TEXT NOT NULL DEFAULT '{}',"
-         " profiles TEXT NOT NULL DEFAULT '[]')");
+         " profiles TEXT NOT NULL DEFAULT '[]',"
+         " lastAudit TEXT NOT NULL DEFAULT '')");
 
     // The euicc table stores the eUICC master data, such as the eID and the
     // counterValue that is required for the replay protection.
@@ -400,9 +432,11 @@ void init(const std::string &db_path)
     // outcome: their processing was interrupted by a crash/restart of the
     // eIM. The API user is expected to delete the item and (if necessary)
     // re-submit the order.
+    // (An audit order in status work follows its step orders: aborting the
+    // steps completes the audit with a failed report.)
     std::vector<std::string> aborted;
     {
-        Stmt stmt("SELECT resourceId FROM rest WHERE status='work'");
+        Stmt stmt("SELECT resourceId FROM rest WHERE status='work' AND facility!='audit'");
         while (stmt.step())
             aborted.push_back(stmt.column_text(0));
     }
@@ -481,14 +515,35 @@ void rest_set_order_der(const std::string &resource_id, const std::string &order
     stmt.step();
 }
 
+bool rest_update_order(const std::string &resource_id, const Json &order)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Stmt stmt("UPDATE rest SET orderJson=?1 WHERE resourceId=?2");
+    stmt.bind(1, order.dump()).bind(2, resource_id);
+    stmt.step();
+    return sqlite3_changes(g_db) == 1;
+}
+
+Guard::Guard()
+{
+    g_mutex.lock();
+}
+
+Guard::~Guard()
+{
+    g_mutex.unlock();
+}
+
 bool rest_delete(const std::string &resource_id, const std::string &facility)
 {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Json order;
     {
-        Stmt check("SELECT resourceId FROM rest WHERE resourceId=?1 AND facility=?2");
+        Stmt check("SELECT orderJson FROM rest WHERE resourceId=?1 AND facility=?2");
         check.bind(1, resource_id).bind(2, facility);
         if (!check.step())
             return false;
+        order = parse_json_or(check.column_text(0), Json());
     }
     {
         Stmt del("DELETE FROM rest WHERE resourceId=?1");
@@ -497,9 +552,13 @@ bool rest_delete(const std::string &resource_id, const std::string &facility)
     }
     // There may be an orphaned work item now, which we must also remove. This
     // will also kill the order in case it is currently in progress.
-    Stmt delwork("DELETE FROM work WHERE resourceId=?1");
-    delwork.bind(1, resource_id);
-    delwork.step();
+    {
+        Stmt delwork("DELETE FROM work WHERE resourceId=?1");
+        delwork.bind(1, resource_id);
+        delwork.step();
+    }
+    // A removed audit step counts as a failed step of its audit.
+    audit::on_order_status(resource_id, facility, "deleted", order);
     return true;
 }
 
@@ -550,12 +609,13 @@ std::optional<WorkItem> work_fetch(const std::string &eid_value, const std::stri
 
     // Read the next pending REST resource from the rest table and create a
     // related work item. (The euicc facility is handled locally by
-    // euicc_setparam and is never dispatched to a remote party.)
+    // euicc_setparam and is never dispatched to a remote party; an audit
+    // order is a container for its step orders, see audit.hpp.)
     // Deliver queued orders in creation order (rowid) - without ORDER BY
     // the sequence would depend on SQLite storage details, which is
     // directly visible when the operator queues several orders at once.
     Stmt stmt("SELECT resourceId, facility, orderJson FROM rest WHERE eidValue=?1 AND "
-              "status='new' AND facility != 'euicc' ORDER BY rowid LIMIT 1");
+              "status='new' AND facility NOT IN ('euicc', 'audit') ORDER BY rowid LIMIT 1");
     stmt.bind(1, eid_value);
     if (!stmt.step()) {
         LOG_INFO("Work: no work item in database, EidValue=", eid_value, ", Pid=", pid);
@@ -704,6 +764,12 @@ bool work_finish(const std::string &pid, const Json &outcome, const std::string 
     if (ok)
         LOG_INFO("Work: finishing work item, Pid=", pid, ", Outcome=", outcome.dump());
     return ok;
+}
+
+void euicc_ensure(const std::string &eid_value)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    euicc_create_if_not_exist(eid_value);
 }
 
 std::optional<long> euicc_counter_tick(const std::string &eid_value)
@@ -1041,6 +1107,15 @@ bool device_set_label(const std::string &eid_value, const std::string &label)
     return sqlite3_changes(g_db) == 1;
 }
 
+bool device_set_last_audit(const std::string &eid_value, const Json &last_audit)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    Stmt upd("UPDATE device SET lastAudit=?1 WHERE eidValue=?2");
+    upd.bind(1, last_audit.dump()).bind(2, eid_value);
+    upd.step();
+    return sqlite3_changes(g_db) == 1;
+}
+
 static DeviceRow device_from_stmt(Stmt &stmt)
 {
     DeviceRow row;
@@ -1052,14 +1127,15 @@ static DeviceRow device_from_stmt(Stmt &stmt)
     row.rplmn = stmt.column_text(5);
     row.info = parse_json_or(stmt.column_text(6), Json::object());
     row.profiles = parse_json_or(stmt.column_text(7), Json::array());
+    row.last_audit = parse_json_or(stmt.column_text(8), Json());
     return row;
 }
 
 std::optional<DeviceRow> device_get(const std::string &eid_value)
 {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    Stmt stmt("SELECT eidValue, label, firstSeen, lastSeen, lastEvent, rplmn, info, profiles "
-              "FROM device WHERE eidValue=?1");
+    Stmt stmt("SELECT eidValue, label, firstSeen, lastSeen, lastEvent, rplmn, info, profiles, "
+              "lastAudit FROM device WHERE eidValue=?1");
     stmt.bind(1, eid_value);
     if (!stmt.step())
         return std::nullopt;
@@ -1070,8 +1146,8 @@ std::vector<DeviceRow> device_list()
 {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     std::vector<DeviceRow> out;
-    Stmt stmt("SELECT eidValue, label, firstSeen, lastSeen, lastEvent, rplmn, info, profiles "
-              "FROM device ORDER BY lastSeen DESC");
+    Stmt stmt("SELECT eidValue, label, firstSeen, lastSeen, lastEvent, rplmn, info, profiles, "
+              "lastAudit FROM device ORDER BY lastSeen DESC");
     while (stmt.step())
         out.push_back(device_from_stmt(stmt));
     return out;

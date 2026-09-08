@@ -71,5 +71,10 @@ Json euicc_package_error_code(int64_t value);
 // Symbolic name for an eimPackageError (ProvideEimPackageResult).
 Json eim_package_error(int64_t value);
 
+// Classify an order (its status and outcome list) into the operator
+// channel's ResultClass: pending(0), success(1), partialSuccess(2),
+// failure(3), procedureError(4), timeout(5), aborted(6).
+int64_t result_class(const std::string &status, const Json &outcome);
+
 } // namespace rest_utils
 } // namespace eim

@@ -5,20 +5,31 @@
 
  Web UI of onomondo-eim, served by the REST server at /ui.
 
+ Look and feel follow the comXplorer trace analyzer (card-trace): a dark
+ workspace with a tab bar, a right-hand action panel with dismissable
+ result cards, stat tiles, chips and pills, one-line rows that unfold to
+ the byte-level detail (hex dump + ASN.1 tree), filter inputs everywhere.
+ No framework, no build step - the page is a single file plus the TLV
+ codec (js/tlv.js) and the operator-channel client (js/op-client.js).
+
  Pages (hash routed):
-   #/                    device list (home)
-   #/device/<EID>        device page: Overall information, Card status,
-                         Installed Profiles, Applet Configuration
-   #/create[/<EID>]      order creation page (order type via drop down:
-                         PSMO / eCO / applet management, mock-up style
-                         forms with check boxes, radios and file drop zones)
-   #/orders[/<EID>]      order monitoring
+   #/                    device fleet (home)
+   #/device/<EID>        device under test: identity, status, memory and
+                         capabilities, eIM association, the last audit
+                         (discrepancy report) and the installed profiles
+   #/create[/<EID>]      order creation (PSMO / eCO / applet management /
+                         audit) with a live DER payload preview
+   #/orders[/<EID>]      order monitoring; an audit order unfolds to its
+                         before/after report
+   #/trace[/<order>]     protocol trace (every ESipa/ES9+ message)
 
  The device page data is collected automatically: when an unknown eUICC
  polls the eIM for the first time (ESipa.GetEimPackageRequest), the eIM
  queues card initialization orders (eUICC data request + listProfileInfo)
- whose results populate the page. Result interpretation follows the GSMA
- SGP.32 v1.2 ASN.1 definitions (asn1/sgp.32-1.2-Final_IPAe_configuration.asn).
+ whose results populate the page. An "audit" order re-runs exactly these
+ collections for a known device and reports what changed. Result
+ interpretation follows the GSMA SGP.32 v1.2 ASN.1 definitions
+ (asn1/sgp.32-1.2-Final_IPAe_configuration.asn).
 -->
 <html lang="en">
 <head>
@@ -26,170 +37,354 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>onomondo-eim</title>
 <style>
-  :root {
-    --bg: #f2f4f7; --panel: #ffffff; --border: #dde3ea; --text: #1c2733;
-    --muted: #5c6b7a; --accent: #0b3d91; --link: #0b6bcb;
-    --ok: #1a7f37; --warn: #b58105; --err: #b42318; --chip: #eef2f6;
-    --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; font: 14px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--text); }
-  header { background: #10222f; color: #fff; padding: 10px 20px; display: flex; align-items: center; gap: 18px; }
-  header h1 { font-size: 17px; margin: 0; font-weight: 600; }
-  header nav a { color: #9fb3c3; text-decoration: none; margin-right: 14px; font-size: 13px; }
-  header nav a.active, header nav a:hover { color: #fff; }
-  header .sub { color: #9fb3c3; font-size: 12px; margin-left: auto; }
-  main { padding: 14px 20px 30px; max-width: 1500px; margin: 0 auto; }
-  .crumbs { font-size: 13px; color: var(--muted); padding: 4px 0 12px; }
-  .crumbs a { color: var(--link); text-decoration: none; }
-  .pagehead { display: flex; align-items: center; gap: 12px; background: var(--panel);
-              border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; }
-  .pagehead h2 { margin: 0; font-size: 17px; color: var(--accent); font-weight: 700; }
-  .pagehead .spacer { flex: 1; }
-  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 14px; }
-  .panel > h3 { font-size: 14px; margin: 0; padding: 11px 16px; font-weight: 700; }
-  .panel .body { padding: 0 16px 14px; }
-  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start; }
-  @media (max-width: 1000px) { .grid2 { grid-template-columns: 1fr; } }
-  table.kv { width: 100%; border-collapse: collapse; }
-  table.kv td { padding: 5px 0; font-size: 13px; border: 0; }
-  table.kv td.k { color: var(--muted); width: 46%; }
-  table.kv td.v { text-align: right; font-weight: 500; word-break: break-all; }
-  table.list { width: 100%; border-collapse: collapse; }
-  table.list th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600;
-                  padding: 8px 10px; border-bottom: 1px solid var(--border); }
-  table.list td { padding: 9px 10px; font-size: 13px; border-bottom: 1px solid #eef1f5; }
-  table.list tr:last-child td { border-bottom: 0; }
-  table.list a { color: var(--link); text-decoration: none; font-family: var(--mono); }
-  .badge { font-size: 11px; font-weight: 700; letter-spacing: .3px; border-radius: 10px; padding: 2px 9px; white-space: nowrap; }
-  .badge.live { background: #d8f3dc; color: var(--ok); }
-  .badge.recent { background: #fff3cd; color: var(--warn); }
-  .badge.offline { background: #e9edf1; color: var(--muted); }
-  .badge.enabled { background: #d8f3dc; color: var(--ok); }
-  .badge.disabled { background: #e9edf1; color: var(--muted); }
-  .badge.new { background: #fff3cd; color: var(--warn); }
-  .badge.work { background: #d7e9ff; color: #084e94; }
-  .badge.done-ok { background: #d8f3dc; color: var(--ok); }
-  .badge.done-err { background: #fde2e0; color: var(--err); }
-  .chip { background: var(--chip); border-radius: 4px; padding: 1px 7px; font-size: 11.5px; color: var(--muted); }
-  .mono { font-family: var(--mono); }
-  button { border: 1px solid var(--border); background: #fff; color: var(--text); border-radius: 5px;
-           padding: 6px 12px; font-size: 13px; cursor: pointer; }
-  button:hover { background: var(--chip); }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-  button.primary:hover { background: #082e6e; }
-  button.small { padding: 2px 8px; font-size: 12px; }
-  button.danger { color: var(--err); }
-  button:disabled { opacity: .45; cursor: not-allowed; }
-  button:disabled:hover { background: #fff; }
-  button.primary:disabled:hover { background: var(--accent); }
-  .checkgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-               gap: 6px 16px; padding: 4px 0; }
-  .checkgrid .item { display: flex; justify-content: space-between; align-items: center;
-                     font-size: 12.5px; color: var(--muted); padding: 3px 0; }
-  .tick { color: var(--ok); font-weight: 700; }
-  .cross { color: #a7b3bf; font-weight: 700; }
-  .subcard { border: 1px solid var(--border); border-radius: 6px; padding: 10px 14px; margin-top: 10px; background: #fbfcfd; }
-  .subcard h4 { margin: 0 0 6px; font-size: 12.5px; color: var(--accent); }
-  .empty { color: var(--muted); text-align: center; padding: 26px 0; }
-  .hint { font-size: 12px; color: var(--muted); }
-  label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 2px; }
-  input[type=text], input[type=number], select { width: 100%; padding: 7px 10px; border: 1px solid var(--border);
-                             border-radius: 5px; font-size: 13px; background: #fff; }
-  .check { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 13px; }
-  .check label { margin: 0; color: var(--text); }
+  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
 
-  /* ---- order creation form (mock-up style) ---- */
-  .formrow { display: grid; grid-template-columns: 190px minmax(0, 640px); gap: 10px 20px;
-             align-items: start; padding: 13px 0; }
-  .formrow > .flabel { font-weight: 700; font-size: 13.5px; padding-top: 8px; }
-  .formrow > .flabel .req { color: var(--err); }
-  .radio-group { display: flex; gap: 34px; flex-wrap: wrap; padding-top: 8px; }
-  .radio-item { display: flex; align-items: flex-start; gap: 8px; font-size: 13.5px; cursor: pointer; }
-  .radio-item input { margin-top: 3px; accent-color: var(--accent); }
-  .radio-item.disabled { color: #a7b3bf; cursor: not-allowed; }
-  .radio-item .sublabel { display: block; font-size: 11.5px; color: var(--muted); margin-top: 1px; }
-  .info-dot { display: inline-block; width: 14px; height: 14px; border-radius: 50%; background: #5c6b7a;
-              color: #fff; font-size: 10px; line-height: 14px; text-align: center; cursor: help; }
-  .switchrow { display: flex; align-items: center; gap: 10px; padding: 13px 0; font-weight: 600; font-size: 13.5px; }
-  .switch { position: relative; width: 40px; height: 21px; flex: none; }
+  :root {
+    --bg: #0b0e17; --bar: #0d1019; --panel: #12151f; --card: #0f1320; --field: #161a26;
+    --raised: #1a1f2e; --raised2: #222838; --open: #141926; --hover: #12151f;
+    --border: #1e2230; --border2: #252a3a; --rowline: #171b27;
+    --text: #e4e6ed; --text2: #c8ccd8; --text3: #c0c4d4; --time: #94a3b8;
+    --muted: #8b92a8; --muted2: #6b7290; --dim: #4a5068; --dim2: #3a4058; --faint: #5a6078;
+    --blue: #3b82f6; --blue2: #2563eb; --bluet: #93c5fd; --teal: #5eead4;
+    --amber: #fbbf24; --amber2: #fcd34d; --green: #4ade80; --green2: #6ee7b7;
+    --red: #f87171; --purple: #c4b5fd; --violet: #8b5cf6; --violet2: #7c3aed;
+    --lime: #a3e635; --orange: #fdba74; --pink: #f0abfc;
+    --sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --mono: 'JetBrains Mono', 'Fira Code', Consolas, 'Liberation Mono', monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body { font: 13px/1.5 var(--sans); background: var(--bg); color: var(--text);
+         display: flex; flex-direction: column; overflow: hidden; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border2); border-radius: 3px; }
+  ::-webkit-scrollbar-thumb:hover { background: var(--dim2); }
+  ::selection { background: var(--blue); color: #fff; }
+  a { color: var(--bluet); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .mono { font-family: var(--mono); }
+  .ic { width: 16px; height: 16px; flex: none; }
+  .ic.sm { width: 13px; height: 13px; }
+  .ic.xs { width: 11px; height: 11px; }
+  .ic.lg { width: 20px; height: 20px; }
+  svg.ic { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .hint { font-size: 12px; color: var(--muted2); }
+  .dim { color: var(--dim); }
+  .nowrap { white-space: nowrap; }
+  .trunc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* ---- shell: tab bar, workspace, side panel ---- */
+  .tabbar { display: flex; align-items: flex-end; gap: 4px; padding: 8px 16px 0; background: var(--bar);
+            border-bottom: 1px solid var(--border); flex: none; }
+  .tabbar .brand { display: flex; align-items: center; gap: 10px; padding: 0 14px 10px 0; margin-right: 6px; }
+  .tabbar .brand .mark { width: 32px; height: 32px; border-radius: 10px; background: rgba(59,130,246,.1);
+                         display: flex; align-items: center; justify-content: center; color: var(--blue); }
+  .tabbar .brand b { display: block; font-size: 14px; letter-spacing: -.01em; color: var(--text); }
+  .tabbar .brand span { display: block; font-size: 11px; color: var(--dim); }
+  .tab { display: flex; align-items: center; gap: 8px; padding: 10px 16px; font-size: 13px; font-weight: 500;
+         color: var(--muted2); border-radius: 8px 8px 0 0; border-bottom: 2px solid transparent; cursor: pointer;
+         transition: color .15s, background .15s; }
+  .tab:hover { color: var(--text3); background: #10131d; text-decoration: none; }
+  .tab.active { color: var(--text); background: var(--panel); border-bottom-color: var(--blue); }
+  .tab.active .ic { color: var(--blue); }
+  .tabbar .status { margin-left: auto; display: flex; align-items: center; gap: 10px; padding-bottom: 10px;
+                    font-size: 12px; color: var(--muted2); }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
+  .dot.on { background: var(--green); animation: pulse 1.6s ease-in-out infinite; }
+  .dot.demo { background: var(--amber); }
+  .dot.off { background: var(--red); }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+  .demobanner { background: #281d0d; color: var(--amber); border-bottom: 1px solid #40300a; padding: 6px 16px;
+                font-size: 12px; flex: none; }
+  .demobanner b { letter-spacing: .06em; }
+  .workspace { flex: 1; display: flex; min-height: 0; }
+  main { flex: 1; min-width: 0; overflow: auto; padding: 16px 18px 40px; }
+  aside.side { width: 300px; flex: none; background: var(--panel); border-left: 1px solid var(--border);
+               display: flex; flex-direction: column; overflow-y: auto; }
+  @media (max-width: 1000px) {
+    .workspace { flex-direction: column; overflow: auto; }
+    main { overflow: visible; }
+    aside.side { width: auto; border-left: 0; border-top: 1px solid var(--border); }
+  }
+  .side .block { padding: 16px; border-bottom: 1px solid var(--border); }
+  .side .block h4 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted2);
+                    margin-bottom: 10px; font-weight: 600; }
+  .side .idcard { background: var(--raised); border: 1px solid var(--border2); border-radius: 12px; padding: 12px 14px; }
+  .side .idcard .row { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; padding: 2px 0; }
+  .side .idcard .row .k { color: var(--muted2); white-space: nowrap; }
+  .side .idcard .row .v { color: var(--text2); font-weight: 500; text-align: right; word-break: break-all; }
+  .side .actions { display: flex; flex-direction: column; gap: 8px; }
+  .side .actions .btn { width: 100%; justify-content: center; padding: 9px 14px; }
+  .side .foot { margin-top: auto; padding: 16px; font-size: 11px; line-height: 1.6; color: var(--dim2); }
+  .notice { position: relative; padding: 12px 14px; border-radius: 12px; border: 1px solid; margin-bottom: 8px; }
+  .notice.success { background: #0d2818; border-color: #1a4028; }
+  .notice.success .t, .notice.success .t .ic { color: var(--green); }
+  .notice.success p { color: var(--green2); }
+  .notice.warning { background: #281d0d; border-color: #40300a; }
+  .notice.warning .t, .notice.warning .t .ic { color: var(--amber); }
+  .notice.warning p { color: var(--amber2); }
+  .notice.error { background: #2a0f12; border-color: #452023; }
+  .notice.error .t, .notice.error .t .ic { color: var(--red); }
+  .notice.error p { color: #fca5a5; }
+  .notice .t { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; padding-right: 20px; }
+  .notice p { margin: 4px 0 0 24px; font-size: 12px; word-break: break-word; }
+  .notice p a { color: inherit; text-decoration: underline; }
+  .notice .x { position: absolute; top: 8px; right: 8px; background: none; border: 0; color: inherit; opacity: .6;
+               cursor: pointer; padding: 3px; border-radius: 4px; display: flex; }
+  .notice .x:hover { opacity: 1; background: rgba(255,255,255,.08); }
+
+  /* ---- page furniture ---- */
+  .crumbs { font-size: 12px; color: var(--muted2); margin-bottom: 10px; display: flex; align-items: center; gap: 6px; }
+  .crumbs .sep { color: var(--dim2); }
+  .pagehead { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+  .pagehead h2 { font-size: 17px; font-weight: 700; color: var(--text); display: flex; align-items: center; gap: 10px; }
+  .pagehead h2 .ic { color: var(--blue); }
+  .pagehead .spacer { flex: 1; }
+  .pagehead .eid { font-family: var(--mono); font-size: 15px; color: var(--teal); font-weight: 600; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .stat { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px 16px; min-width: 0; }
+  .stat .l { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted2); font-weight: 600; }
+  .stat .v { font-size: 18px; font-weight: 700; color: var(--text); font-family: var(--mono); margin-top: 2px;
+             overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: flex; align-items: center; gap: 8px; }
+  .stat .s { font-size: 11px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sec { display: flex; align-items: center; gap: 8px; margin: 18px 0 10px; }
+  .sec h2 { font-size: 13px; font-weight: 700; color: var(--text); }
+  .sec .ic { color: var(--blue); }
+  .sec .count { font-size: 11px; color: var(--dim); background: var(--field); padding: 1px 8px; border-radius: 999px;
+                border: 1px solid var(--border2); }
+  .sec .note { font-size: 12px; color: var(--muted2); }
+  .sec .spacer { flex: 1; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; margin-bottom: 14px; }
+  .card-head { display: flex; align-items: center; gap: 8px; padding: 11px 16px; flex-wrap: wrap; }
+  .card-head h3 { font-size: 13px; font-weight: 700; color: var(--text); display: flex; align-items: center; gap: 8px; }
+  .card-head h3 .ic { color: var(--blue); }
+  .card-head .spacer { flex: 1; }
+  .card-body { padding: 0 16px 14px; }
+  .card-body.flush { padding: 0; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start; }
+  @media (max-width: 1300px) { .grid2 { grid-template-columns: 1fr; } }
+  .empty { text-align: center; padding: 36px 12px; color: var(--faint); font-size: 14px; font-weight: 500; }
+  .empty .ic { width: 44px; height: 44px; color: var(--border2); stroke-width: 1.5; margin: 0 auto 10px; display: block; }
+  .empty small { display: block; font-size: 12px; color: var(--dim2); margin-top: 4px; font-weight: 400; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; background: var(--field);
+          border: 1px solid var(--border2); border-radius: 8px; font-size: 12px; max-width: 100%; }
+  .chip .l { color: var(--muted2); }
+  .chip .v { font-family: var(--mono); font-weight: 500; color: var(--text2); overflow: hidden; text-overflow: ellipsis; }
+  .chip .v.teal { color: var(--teal); }
+  .pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; border: 1px solid;
+          font-size: 11px; font-weight: 600; white-space: nowrap; line-height: 1.5; }
+  .pill.xs { font-size: 10px; padding: 0 6px; }
+  .kb { display: inline-block; padding: 2px 6px; border-radius: 4px; border: 1px solid; font-size: 10px; font-weight: 600;
+        letter-spacing: .06em; text-transform: uppercase; white-space: nowrap; line-height: 1.5; }
+  .ok { background: #0d2818; color: var(--green); border-color: #1a4028; }
+  .ko { background: #2a0f12; color: var(--red); border-color: #452023; }
+  .warn { background: #281d0d; color: var(--amber); border-color: #40300a; }
+  .neutral { background: var(--field); color: var(--muted); border-color: var(--border2); }
+  .blue { background: #0d1f33; color: var(--bluet); border-color: #1e3a5f; }
+  .purple { background: #241533; color: var(--purple); border-color: #3b2a5a; }
+  .teal { background: #0d2825; color: var(--teal); border-color: #1a4a42; }
+  .lime { background: #1a2a10; color: var(--lime); border-color: #2f4a1a; }
+  .orange { background: #2a1a10; color: var(--orange); border-color: #4a2f1a; }
+  .pink { background: #2a1533; color: var(--pink); border-color: #4a2a5a; }
+
+  /* ---- buttons, inputs ---- */
+  .btn { display: inline-flex; align-items: center; gap: 8px; padding: 7px 14px; border-radius: 12px; font: 500 13px var(--sans);
+         border: 1px solid var(--border2); background: var(--raised); color: var(--text3); cursor: pointer;
+         transition: background .15s, transform .1s, color .15s; white-space: nowrap; }
+  .btn:hover { background: var(--raised2); text-decoration: none; }
+  .btn:active { transform: scale(.97); }
+  .btn:disabled { opacity: .4; cursor: not-allowed; transform: none; }
+  .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; box-shadow: 0 10px 15px -3px rgba(59,130,246,.2); }
+  .btn.primary:hover { background: var(--blue2); }
+  .btn.accent { background: var(--violet); border-color: var(--violet); color: #fff; box-shadow: 0 10px 15px -3px rgba(139,92,246,.2); }
+  .btn.accent:hover { background: var(--violet2); }
+  .btn.danger { color: var(--red); border-color: #452023; }
+  .btn.danger:hover { background: #2a0f12; }
+  .btn.sm { padding: 4px 10px; font-size: 12px; border-radius: 8px; gap: 6px; }
+  .btn.link { background: none; border: 0; color: var(--bluet); padding: 2px 4px; }
+  .btn.link:hover { text-decoration: underline; }
+  .tog { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; padding: 6px 10px; border-radius: 8px;
+         border: 1px solid var(--border2); background: var(--field); color: var(--dim); cursor: pointer; font-family: var(--sans); }
+  .tog:hover { color: var(--muted); }
+  .tog.on { background: rgba(59,130,246,.1); border-color: rgba(59,130,246,.4); color: var(--bluet); }
+  .toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+  .toolbar .spacer { flex: 1; }
+  .filter { position: relative; flex: 1; min-width: 220px; }
+  .filter .ic { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); color: var(--dim); }
+  .filter input[type=text] { padding-left: 38px; }
+  .head-actions { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+  input[type=text], input[type=number], select, textarea {
+    width: 100%; padding: 8px 12px; background: var(--field); border: 1px solid var(--border2); border-radius: 8px;
+    font: 13px var(--sans); color: var(--text2); outline: none; transition: border-color .15s, box-shadow .15s; }
+  input[type=text].mono, textarea.mono { font-family: var(--mono); color: var(--teal); }
+  input::placeholder, textarea::placeholder { color: var(--dim2); }
+  input:focus, select:focus, textarea:focus { border-color: var(--blue); box-shadow: 0 0 0 1px rgba(59,130,246,.3); }
+  select { appearance: none; -webkit-appearance: none; padding-right: 30px;
+           background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%236b7290' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='m6 9 6 6 6-6'/></svg>");
+           background-repeat: no-repeat; background-position: right 10px center; }
+  select option { background: var(--raised); color: var(--text2); }
+  input[type=checkbox], input[type=radio] { accent-color: var(--blue); width: 14px; height: 14px; }
+  label { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted2);
+          font-weight: 600; margin: 8px 0 4px; }
+  .check { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; color: var(--text3); }
+  .check label { margin: 0; text-transform: none; letter-spacing: 0; font-size: 13px; font-weight: 400; color: var(--text3); }
+
+  /* ---- tables ---- */
+  .tblwrap { overflow-x: auto; }
+  table.tbl { width: 100%; border-collapse: collapse; }
+  table.tbl th { text-align: left; padding: 8px 12px; font-size: 11px; font-weight: 600; text-transform: uppercase;
+                 letter-spacing: .06em; color: var(--muted2); background: var(--field); white-space: nowrap; }
+  table.tbl td { padding: 7px 12px; font-size: 12.5px; border-top: 1px solid var(--rowline); vertical-align: middle; color: var(--text3); }
+  table.tbl tbody tr:hover td { background: var(--hover); }
+  table.tbl tr.row { cursor: pointer; }
+  table.tbl tr.row.open td { background: var(--open); }
+  table.tbl tr.detail td { background: rgba(11,14,23,.6); padding: 12px 16px 16px 40px; cursor: default; }
+  table.tbl tr.detail:hover td { background: rgba(11,14,23,.6); }
+  table.tbl td.t { font-family: var(--mono); color: var(--time); white-space: nowrap; }
+  table.tbl td.m { font-family: var(--mono); color: var(--teal); }
+  table.tbl td.num { font-family: var(--mono); color: var(--text2); text-align: right; }
+  table.tbl td.chev { width: 28px; padding-right: 0; color: var(--muted2); }
+  table.tbl tr.open td.chev .ic { transform: rotate(90deg); }
+  table.tbl td.chev .ic { transition: transform .15s; }
+  table.tbl td.r { text-align: right; }
+  table.kv { width: 100%; border-collapse: collapse; }
+  table.kv td { padding: 5px 0; font-size: 12.5px; vertical-align: top; }
+  table.kv td.k { color: var(--muted2); width: 44%; }
+  table.kv td.v { text-align: right; font-weight: 500; color: var(--text2); word-break: break-all; }
+  table.kv td.v.m { font-family: var(--mono); color: var(--teal); }
+  table.kv tr + tr td { border-top: 1px solid var(--rowline); }
+  .marks { display: inline-flex; gap: 4px; margin-left: 6px; vertical-align: middle; }
+  .checkgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 4px 16px; padding: 4px 0; }
+  .checkgrid .item { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted); padding: 3px 0; }
+  .checkgrid .item .ic { color: var(--green); }
+  .checkgrid .item .ic.no { color: var(--dim2); }
+  .checkgrid .item .val { color: var(--text2); font-weight: 500; font-family: var(--mono); }
+  .subcard { border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; margin-top: 10px; background: var(--panel); }
+  .subcard h4 { margin: 0 0 6px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted2); font-weight: 600; }
+
+  /* ---- byte level: hex dump, ASN.1 tree table, copy buttons ---- */
+  .hexdump { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px 8px;
+             font-family: var(--mono); font-size: 11px; line-height: 20px; max-height: 260px; overflow: auto; margin: 6px 0 10px; }
+  .hexdump .hexhead { display: flex; align-items: center; gap: 8px; color: var(--dim); font-family: var(--sans); font-size: 11px;
+                      margin-bottom: 2px; }
+  .hexdump .hl { display: flex; gap: 16px; white-space: pre; }
+  .hexdump .off { color: var(--dim2); user-select: none; }
+  .hexdump .hx { color: rgba(94,234,212,.75); min-width: 368px; }
+  .hexdump .as { color: var(--dim); }
+  .copy { background: none; border: 0; color: var(--muted2); cursor: pointer; padding: 3px; border-radius: 4px; display: inline-flex;
+          align-items: center; vertical-align: middle; opacity: .6; }
+  .copy:hover { background: var(--border2); opacity: 1; }
+  .copy.done { color: var(--green); opacity: 1; }
+  table.tree { width: 100%; border-collapse: collapse; font-size: 12px; margin: 6px 0 10px; }
+  table.tree th { text-align: left; padding: 6px 12px; font-size: 11px; font-weight: 600; text-transform: uppercase;
+                  letter-spacing: .06em; color: var(--muted2); background: var(--field); }
+  table.tree td { padding: 4px 12px; border-top: 1px solid var(--rowline); vertical-align: top; }
+  table.tree tr:hover td { background: var(--hover); }
+  table.tree td.f { color: var(--text2); font-weight: 600; white-space: nowrap; }
+  table.tree td.f .ty { color: var(--muted2); font-weight: 400; margin-left: 6px; }
+  table.tree td.tg { font-family: var(--mono); color: var(--purple); white-space: nowrap; }
+  table.tree td.vl { font-family: var(--mono); color: var(--teal); word-break: break-all; }
+  table.tree td.mn { color: var(--green); font-weight: 500; }
+  table.tree td.mn .err { color: var(--red); }
+  .treewrap { border: 1px solid var(--border); border-radius: 8px; overflow: auto; max-height: 480px; background: var(--card); }
+  .detail h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted2); margin: 12px 0 4px; font-weight: 600; }
+  .detail h3:first-child { margin-top: 0; }
+  pre.json { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; color: var(--text2);
+             font-family: var(--mono); font-size: 11.5px; white-space: pre-wrap; word-break: break-all; margin: 6px 0 10px; max-height: 300px; overflow: auto; }
+  details.fold > summary { cursor: pointer; list-style: none; padding: 8px 16px; display: flex; align-items: center; gap: 8px; font-size: 12px;
+                           color: var(--muted2); border-top: 1px solid var(--border); user-select: none; }
+  details.fold > summary::-webkit-details-marker { display: none; }
+  details.fold > summary:hover { color: var(--text3); background: var(--hover); }
+  details.fold > summary .chev { transition: transform .15s; }
+  details.fold[open] > summary .chev { transform: rotate(90deg); }
+
+  /* ---- order creation form ---- */
+  .formrow { display: grid; grid-template-columns: 190px minmax(0, 640px); gap: 10px 20px; align-items: start; padding: 12px 0;
+             border-top: 1px solid var(--rowline); }
+  .formrow:first-child { border-top: 0; }
+  .formrow > .flabel { font-weight: 600; font-size: 12.5px; padding-top: 8px; color: var(--text2); }
+  .formrow > .flabel .req { color: var(--red); }
+  .formrow .hint { display: block; margin-top: 4px; }
+  @media (max-width: 800px) { .formrow { grid-template-columns: 1fr; } }
+  .radio-group { display: flex; gap: 28px; flex-wrap: wrap; padding-top: 8px; }
+  .radio-item { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; cursor: pointer; color: var(--text3); }
+  .radio-item input { margin-top: 3px; }
+  .radio-item.disabled { color: var(--dim); cursor: not-allowed; }
+  .radio-item .sublabel { display: block; font-size: 11.5px; color: var(--muted2); margin-top: 1px; }
+  .switchrow { display: flex; align-items: center; gap: 10px; padding: 12px 0; font-weight: 600; font-size: 12.5px; color: var(--text2);
+               border-top: 1px solid var(--rowline); }
+  .switch { position: relative; width: 38px; height: 20px; flex: none; }
   .switch input { opacity: 0; width: 0; height: 0; }
-  .switch .slider { position: absolute; inset: 0; background: #c3ccd6; border-radius: 21px; transition: .15s; cursor: pointer; }
-  .switch .slider::before { content: ""; position: absolute; width: 15px; height: 15px; border-radius: 50%;
-                            background: #fff; left: 3px; top: 3px; transition: .15s; }
-  .switch input:checked + .slider { background: var(--accent); }
-  .switch input:checked + .slider::before { transform: translateX(19px); }
-  .formchecks { display: grid; grid-template-columns: repeat(3, minmax(150px, 1fr));
-                gap: 12px 18px; padding-top: 8px; }
+  .switch .slider { position: absolute; inset: 0; background: var(--border2); border-radius: 20px; transition: .15s; cursor: pointer; }
+  .switch .slider::before { content: ""; position: absolute; width: 14px; height: 14px; border-radius: 50%; background: #fff; left: 3px; top: 3px; transition: .15s; }
+  .switch input:checked + .slider { background: var(--blue); }
+  .switch input:checked + .slider::before { transform: translateX(18px); }
+  .formchecks { display: grid; grid-template-columns: repeat(3, minmax(150px, 1fr)); gap: 10px 18px; padding-top: 8px; }
   .formchecks.cols2 { grid-template-columns: repeat(2, minmax(150px, 1fr)); }
-  .checkitem { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer;
-               margin: 0; color: var(--text); }
-  .checkitem input { accent-color: var(--accent); width: 15px; height: 15px; flex: none; margin: 0; }
+  .checkitem { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; margin: 0; color: var(--text3);
+               text-transform: none; letter-spacing: 0; font-weight: 400; }
+  .checkitem input { flex: none; margin: 0; }
   .fieldgrid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 18px; align-items: end; }
   .fieldgrid2 label { margin-top: 0; }
-  .dropzone { border: 2px dashed #b9c4e0; border-radius: 8px; background: #f6f7fe;
-              padding: 22px 10px; text-align: center; color: var(--muted); font-size: 13px;
-              cursor: pointer; }
-  .dropzone.drag { border-color: var(--accent); background: #eef0fb; }
-  .dropzone .dz-icon { font-size: 20px; color: var(--accent); }
-  .dropzone a { color: var(--link); text-decoration: underline; }
-  .dropzone .dz-file { color: var(--ok); font-weight: 600; }
-  .dropzone .hint { display: block; margin-top: 4px; }
-  .formfoot { display: flex; align-items: center; gap: 10px; border-top: 1px solid var(--border);
-              padding: 14px 0 2px; margin-top: 8px; }
+  .dropzone { border: 2px dashed var(--border2); border-radius: 12px; background: var(--field); padding: 20px 10px; text-align: center;
+              color: var(--muted2); font-size: 13px; cursor: pointer; transition: border-color .15s, background .15s; }
+  .dropzone.drag, .dropzone:hover { border-color: var(--blue); background: rgba(59,130,246,.06); }
+  .dropzone .dz-icon { color: var(--blue); margin-bottom: 4px; }
+  .dropzone .dz-icon .ic { width: 22px; height: 22px; }
+  .dropzone a { text-decoration: underline; }
+  .dropzone .dz-file { color: var(--green); font-weight: 600; }
+  .formfoot { display: flex; align-items: center; gap: 10px; border-top: 1px solid var(--border); padding: 14px 0 2px; margin-top: 8px; }
   .formfoot .spacer { flex: 1; }
   .queue { display: flex; flex-wrap: wrap; gap: 8px; padding: 6px 0; }
-  .queue .qitem { background: var(--chip); border: 1px solid var(--border); border-radius: 14px;
-                  padding: 3px 12px; font-size: 12.5px; display: flex; gap: 8px; align-items: center; }
-  .queue .qitem b { color: var(--accent); }
-  .queue .qitem span.x { cursor: pointer; color: var(--err); font-weight: 700; }
-  #createMsg { font-size: 13px; min-height: 18px; padding-top: 8px; }
-  #createMsg.ok { color: var(--ok); } #createMsg.err { color: var(--err); }
+  .queue .qitem { background: var(--field); border: 1px solid var(--border2); border-radius: 14px; padding: 3px 12px; font-size: 12px;
+                  display: flex; gap: 8px; align-items: center; color: var(--text3); }
+  .queue .qitem b { color: var(--bluet); }
+  .queue .qitem .x { cursor: pointer; color: var(--red); font-weight: 700; }
+  #createMsg { font-size: 12.5px; min-height: 18px; padding-top: 8px; }
+  #createMsg.ok { color: var(--green); } #createMsg.err { color: var(--red); }
+  .preview { margin-top: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); overflow: hidden; }
+  .preview .ph { display: flex; align-items: center; gap: 8px; padding: 8px 14px; font-size: 11px; text-transform: uppercase;
+                 letter-spacing: .06em; color: var(--muted2); font-weight: 600; border-bottom: 1px solid var(--border); }
+  .preview .ph .spacer { flex: 1; }
+  .preview .pb { padding: 8px 14px 10px; font-family: var(--mono); font-size: 11.5px; color: rgba(94,234,212,.8); word-break: break-all;
+                 line-height: 1.6; max-height: 140px; overflow: auto; }
+  .preview .pb.err { color: var(--amber); font-family: var(--sans); }
 
-  /* ---- order list ---- */
-  .order { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 10px; background: var(--panel); }
-  .order-head { display: flex; align-items: center; gap: 10px; padding: 9px 12px; cursor: pointer; flex-wrap: wrap; }
-  .order-head:hover { background: #f8fafc; }
-  .order-head .rid { font-family: var(--mono); font-size: 12px; color: var(--muted); }
-  .order-head .eid { font-family: var(--mono); font-size: 12px; }
-  .order-body { border-top: 1px solid var(--border); padding: 12px 14px; display: none; }
-  .order.open .order-body { display: block; }
-  .order-body h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); margin: 12px 0 6px; }
-  .order-body h3:first-child { margin-top: 0; }
-  pre.json, pre.hex { background: #0f1720; color: #d5e3f0; border-radius: 6px; padding: 10px;
-                      font-family: var(--mono); font-size: 12px; overflow-x: auto; margin: 0;
-                      white-space: pre-wrap; word-break: break-all; }
-  pre.hex { color: #9ecbff; }
-  .tree, .tree ul { list-style: none; margin: 0; padding-left: 18px; }
-  .tree { padding-left: 0; border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px;
-          background: #fbfcfd; font-family: var(--mono); font-size: 12.5px; }
-  .tree .fname { color: #084e94; font-weight: 600; }
-  .tree .ftype { color: var(--muted); }
-  .tree .ftag { color: #8250df; }
-  .tree .fval { color: #0a3069; }
-  .tree .fmean { color: var(--ok); font-weight: 600; }
-  .tree .ferr { color: var(--err); font-weight: 600; }
-  .toolbar { display: flex; align-items: center; gap: 12px; padding: 0 0 12px; }
-  .toolbar .spacer { flex: 1; }
-  .demobanner { background: #fff3cd; color: #7a5b00; border-bottom: 1px solid #eadfb0;
-                padding: 7px 20px; font-size: 12.5px; }
-  .demobanner b { letter-spacing: .4px; }
+  /* ---- audit report ---- */
+  .audit-sum { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+  .audit-sum .big { font-size: 15px; font-weight: 700; color: var(--text); }
+  .audit-steps { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0 4px; }
+  table.audit td.f { color: var(--text2); }
+  table.audit td.f .grp { display: block; font-size: 10.5px; color: var(--dim); text-transform: uppercase; letter-spacing: .05em; }
+  table.audit td.b { font-family: var(--mono); color: var(--muted); word-break: break-all; }
+  table.audit td.a { font-family: var(--mono); color: var(--teal); word-break: break-all; }
+  table.audit tr.diff td.a { color: var(--amber2); }
+  table.audit tr.grp td { background: var(--field); color: var(--muted2); font-size: 11px; text-transform: uppercase;
+                         letter-spacing: .06em; font-weight: 600; padding: 5px 12px; }
+  table.audit tr.grp:hover td { background: var(--field); }
+  .longval { display: inline-block; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 </style>
 </head>
 <body>
-<header>
-  <h1>onomondo-eim</h1>
-  <nav>
-    <a href="#/" id="navDevices">Devices</a>
-    <a href="#/orders" id="navOrders">Orders</a>
-    <a href="#/trace" id="navTrace">Protocol</a>
-  </nav>
-  <span class="sub" id="eimInfo">connecting&hellip;</span>
-</header>
+<div class="tabbar">
+  <div class="brand">
+    <div class="mark"><svg class="ic lg" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg></div>
+    <div><b>onomondo-eim</b><span>SGP.32 eIM &middot; operator console</span></div>
+  </div>
+  <a class="tab" href="#/" id="navDevices"><svg class="ic" viewBox="0 0 24 24"><rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/></svg>Devices</a>
+  <a class="tab" href="#/orders" id="navOrders"><svg class="ic" viewBox="0 0 24 24"><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/></svg>Orders</a>
+  <a class="tab" href="#/trace" id="navTrace"><svg class="ic" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg>Protocol</a>
+  <div class="status"><span class="dot" id="liveDot"></span><span id="liveText">connecting&hellip;</span></div>
+</div>
 <div id="demoBanner" class="demobanner" style="display:none"><b>DEMO MODE</b> &mdash;
-no eIM backend reachable, showing a captured example dataset. Orders created here are
-simulated locally (they are not sent to any eUICC).</div>
-<main id="main"></main>
+no eIM backend reachable, showing a captured example dataset. Orders and audits created here are
+simulated locally (nothing is sent to an eUICC).</div>
+<div class="workspace">
+  <main id="main"></main>
+  <aside class="side" id="side"></aside>
+</div>
 
 <script src="demo-data.js"></script>
 <script src="js/tlv.js"></script>
@@ -200,14 +395,56 @@ simulated locally (they are not sent to any eUICC).</div>
 /* ================================================================== *
  * helpers
  * ================================================================== */
+const ICONS = {
+  shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>',
+  smartphone: '<rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/>',
+  cpu: '<rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/>',
+  orders: '<path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>',
+  activity: '<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/>',
+  search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+  chevron: '<path d="m9 18 6-6-6-6"/>',
+  plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
+  refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+  checkcircle: '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>',
+  alert: '<circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>',
+  x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  audit: '<rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/>',
+  compare: '<circle cx="5" cy="6" r="3"/><path d="M12 6h5a2 2 0 0 1 2 2v7"/><path d="m15 9-3-3 3-3"/><circle cx="19" cy="18" r="3"/><path d="M12 18H7a2 2 0 0 1-2-2V9"/><path d="m9 15 3 3-3 3"/>',
+  radio: '<path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/>',
+  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
+  trash: '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>',
+  pencil: '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/>',
+  waypoints: '<circle cx="12" cy="4.5" r="2.5"/><path d="m10.2 6.3-3.9 3.9"/><circle cx="4.5" cy="12" r="2.5"/><path d="M7 12h10"/><circle cx="19.5" cy="12" r="2.5"/><path d="m13.8 17.7 3.9-3.9"/><circle cx="12" cy="19.5" r="2.5"/>',
+  unfold: '<path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/>',
+  fold: '<path d="m7 20 5-5 5 5"/><path d="m7 4 5 5 5-5"/>',
+  arrowright: '<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>',
+  arrowleft: '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
+  card: '<rect width="20" height="14" x="2" y="5" rx="2"/><line x1="2" x2="22" y1="10" y2="10"/>',
+  server: '<rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/>',
+  braces: '<path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1"/><path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"/>',
+  memory: '<path d="M6 19v-3"/><path d="M10 19v-3"/><path d="M14 19v-3"/><path d="M18 19v-3"/><path d="M8 11V9"/><path d="M16 11V9"/><path d="M12 11V9"/><path d="M2 15h20"/><path d="M2 7a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v1.1a2 2 0 0 0 0 3.837V17a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-5.1a2 2 0 0 0 0-3.837Z"/>',
+  key: '<path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4"/><path d="m21 2-9.6 9.6"/><circle cx="7.5" cy="15.5" r="5.5"/>',
+  info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+  clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+  upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/>',
+  filetext: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>',
+};
+function icon(name, cls) {
+  return '<svg class="ic' + (cls ? " " + cls : "") + '" viewBox="0 0 24 24">' + (ICONS[name] || "") + "</svg>";
+}
 function escapeHtml(text) {
-  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+                     .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 function isHex(value) { return /^([0-9A-Fa-f]{2})+$/.test(value); }
+function pad2(n) { return String(n).padStart(2, "0"); }
 function fmtDate(seconds) {
   if (!seconds) return "-";
   const d = new Date(seconds * 1000);
-  return d.toLocaleDateString() + " - " + d.toLocaleTimeString();
+  return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " +
+         pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
 }
 function fmtAgo(seconds) {
   if (seconds === null || seconds === undefined) return "-";
@@ -220,26 +457,257 @@ function fmtAgo(seconds) {
   if (m && !w) parts.push(m + "m"); if (s && !w && !d && !h) parts.push(s + "s");
   return (parts.slice(0, 3).join(" ") || "0s") + " ago";
 }
-function connBadge(seconds) {
-  if (seconds === null || seconds === undefined) return '<span class="badge offline">Never</span>';
-  if (seconds < 120) return '<span class="badge live">Live</span>';
-  if (seconds < 3600) return '<span class="badge recent">Recent</span>';
-  return '<span class="badge offline">Offline</span>';
+function fmtNum(n) {
+  if (n === undefined || n === null || n === "") return "-";
+  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
 }
-function kvRow(key, value) {
-  return '<tr><td class="k">' + escapeHtml(key) + '</td><td class="v">' + value + "</td></tr>";
+function fmtBytes(n) {
+  if (n === undefined || n === null) return "-";
+  if (n < 10240) return fmtNum(n) + " B";
+  return (n / 1024).toFixed(n < 102400 ? 1 : 0) + " kB";
 }
-const dash = '<span class="hint">-</span>';
+function connState(seconds) {
+  if (seconds === null || seconds === undefined) return { text: "Never", tone: "neutral" };
+  if (seconds < 120) return { text: "Live", tone: "ok" };
+  if (seconds < 3600) return { text: "Recent", tone: "warn" };
+  return { text: "Offline", tone: "neutral" };
+}
+function pill(text, tone, title, extra) {
+  return '<span class="pill ' + (tone || "neutral") + (extra ? " " + extra : "") + '"' +
+         (title ? ' title="' + escapeHtml(title) + '"' : "") + ">" + text + "</span>";
+}
+function connPill(seconds) { const s = connState(seconds); return pill(s.text, s.tone); }
+function kb(text, tone) { return '<span class="kb ' + (tone || "neutral") + '">' + escapeHtml(text) + "</span>"; }
+const FACILITY_TONE = { psmo: "blue", eco: "purple", download: "teal", edr: "lime", euicc: "orange",
+                        ipaconfig: "pink", audit: "warn" };
+function facilityBadge(facility) { return kb(facility, FACILITY_TONE[facility] || "neutral"); }
+function chip(label, value, accent, title) {
+  return '<span class="chip"' + (title ? ' title="' + escapeHtml(title) + '"' : "") + '><span class="l">' +
+         escapeHtml(label) + '</span><span class="v' + (accent ? " " + accent : "") + '">' + value + "</span></span>";
+}
+function statTile(label, value, sub, title) {
+  return '<div class="stat"' + (title ? ' title="' + escapeHtml(title) + '"' : "") + '><div class="l">' +
+         escapeHtml(label) + '</div><div class="v">' + value + "</div>" +
+         (sub !== undefined ? '<div class="s">' + sub + "</div>" : "") + "</div>";
+}
+function kvRow(key, value, cls) {
+  return '<tr><td class="k">' + escapeHtml(key) + '</td><td class="v' + (cls ? " " + cls : "") + '">' + value + "</td></tr>";
+}
+function sectionHead(iconName, title, count, note, right) {
+  return '<div class="sec">' + icon(iconName) + "<h2>" + escapeHtml(title) + "</h2>" +
+         (count !== undefined ? '<span class="count">' + count + "</span>" : "") +
+         (note ? '<span class="note">' + note + "</span>" : "") +
+         (right ? '<span class="spacer"></span>' + right : "") + "</div>";
+}
+function emptyState(iconName, text, sub) {
+  return '<div class="empty">' + icon(iconName) + escapeHtml(text) + (sub ? "<small>" + sub + "</small>" : "") + "</div>";
+}
+const dash = '<span class="dim">&ndash;</span>';
+function shortId(id) { return id && id.length > 8 ? id.slice(0, 8) + "…" : (id || ""); }
+function copyBtn(text, title) {
+  if (!text) return "";
+  return '<button class="copy" data-copy="' + escapeHtml(text) + '" title="' + escapeHtml(title || "Copy to clipboard") + '">' +
+         icon("copy", "sm") + "</button>";
+}
+document.addEventListener("click", event => {
+  const button = event.target.closest("button.copy");
+  if (!button) return;
+  event.stopPropagation();
+  event.preventDefault();
+  const done = () => {
+    button.classList.add("done");
+    button.innerHTML = icon("check", "sm");
+    setTimeout(() => { button.classList.remove("done"); button.innerHTML = icon("copy", "sm"); }, 1500);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText)
+    navigator.clipboard.writeText(button.dataset.copy).then(done, done);
+  else done();
+});
+
+// Hex dump in the trace-analyzer layout: offset, 16 bytes, ASCII.
+function hexDump(hex, label) {
+  const clean = (hex || "").replace(/\s+/g, "").toUpperCase();
+  if (!clean) return '<div class="hexdump"><div class="hexhead">' + escapeHtml(label || "") + " (empty)</div></div>";
+  let lines = "";
+  for (let offset = 0; offset < clean.length; offset += 32) {
+    const chunk = clean.slice(offset, offset + 32);
+    const pairs = chunk.match(/.{1,2}/g) || [];
+    const ascii = pairs.map(p => { const b = parseInt(p, 16); return b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : "·"; }).join("");
+    lines += '<div class="hl"><span class="off">' + (offset / 2).toString(16).padStart(4, "0") + '</span><span class="hx">' +
+             pairs.join(" ") + '</span><span class="as">' + escapeHtml(ascii) + "</span></div>";
+  }
+  return '<div class="hexdump"><div class="hexhead"><span>' + escapeHtml(label || "DER") + " &middot; " + (clean.length / 2) +
+         " bytes</span>" + copyBtn(clean, "Copy hex") + "</div>" + lines + "</div>";
+}
+
+// ASN.1 tree as a byte-level table (field, tag, value, meaning), one row per
+// node, indented by depth. Accepts both the client-side TLV.tree() shape and
+// the backend interpretation shape (name/type/tag/value/meaning/error).
+function treeTable(node) {
+  if (!node) return "";
+  let rows = "";
+  const walk = (n, depth) => {
+    if (!n) return;
+    let value = "";
+    if (n.value !== undefined && n.value !== null) {
+      const text = typeof n.value === "string" && n.value.length > 96
+          ? n.value.slice(0, 96) + "… (" + Math.floor(n.value.length / 2) + " bytes)" : String(n.value);
+      value = escapeHtml(text) + (typeof n.value === "string" && n.value.length > 96 ? copyBtn(n.value) : "");
+    } else if (n.value === null) {
+      value = "NULL";
+    }
+    rows += '<tr><td class="f" style="padding-left:' + (12 + depth * 18) + 'px">' +
+            escapeHtml(n.name !== undefined ? n.name : "DO") +
+            (n.type && n.type !== n.name ? '<span class="ty">' + escapeHtml(n.type) + "</span>" : "") + "</td>" +
+            '<td class="tg">' + (n.tag ? escapeHtml(n.tag) : "") + (n.length !== undefined ? ' <span class="dim">(' + n.length + ")</span>" : "") + "</td>" +
+            '<td class="vl">' + value + "</td>" +
+            '<td class="mn">' + (n.meaning !== undefined ? escapeHtml(n.meaning) : "") +
+            (n.error !== undefined ? '<span class="err">! ' + escapeHtml(n.error) + "</span>" : "") + "</td></tr>";
+    for (const child of n.children || []) walk(child, depth + 1);
+  };
+  walk(node, 0);
+  return '<div class="treewrap"><table class="tree"><thead><tr><th>Field</th><th>Tag</th><th>Value</th><th>Meaning</th></tr></thead><tbody>' +
+         rows + "</tbody></table></div>";
+}
+function derTree(hex) {
+  try { return TLV.tree(TLV.parseAll(TLV.unhex(hex))); } catch (e) { return null; }
+}
+function matchesFilter(filter, ...texts) {
+  if (!filter) return true;
+  const f = filter.toLowerCase();
+  return texts.some(t => t && String(t).toLowerCase().includes(f));
+}
 
 /* ================================================================== *
- * demo mode: a client side mock of the eIM REST API
+ * audit helpers shared by the device page, the orders page and the
+ * demo mode (a JS mirror of src/audit.cpp's snapshot/diff)
+ * ================================================================== */
+const AUDIT_LABELS = {
+  cardVersion: "Card version", profileVersion: "Profile version", svn: "SVN", imei: "IMEI", tac: "TAC",
+  ipaVersion: "IPA version", ipaMode: "IPA mode", ipaFeatures: "IPA features", supportedProtocols: "Supported protocols",
+  freeNonVolatileMemory: "Free non-volatile memory", freeVolatileMemory: "Free volatile memory",
+  installedApplications: "Installed applications", sasAccreditationNumber: "SAS accreditation",
+  defaultSmdpAddress: "Default SM-DP+ address", associationToken: "Association token", euiccInfo2: "EUICCInfo2 (raw DER)",
+  extCardResource: "extCardResource (raw)", signAlgo: "Signature algorithm", signPubKey: "eUICC signing key",
+  rplmn: "Last registered PLMN", profileState: "State", profileName: "Profile name", profileNickname: "Nickname",
+  serviceProviderName: "Service provider", profileClass: "Class", fallbackAttribute: "Fallback attribute",
+  fallbackAllowed: "Fallback allowed", ecallIndication: "eCall indication", isdpAid: "ISD-P AID", iconType: "Icon type", icon: "Icon",
+};
+const AUDIT_GROUPS = { card: "Card data (eUICC data request)", euicc: "eIM association (learned key)",
+                       device: "Device (polls)" };
+// "card.cardVersion" -> {group, key, label}; "profile[89..].state" -> profile group
+function auditField(field) {
+  let match = field.match(/^profile\[([^\]]*)\](?:\.(.+))?$/);
+  if (match)
+    return { group: "profile:" + match[1], groupLabel: "Profile " + match[1], key: match[2] || "",
+             label: match[2] ? (AUDIT_LABELS[match[2]] || match[2]) : "Profile" };
+  match = field.match(/^([a-z]+)\.(.+)$/);
+  if (match)
+    return { group: match[1], groupLabel: AUDIT_GROUPS[match[1]] || match[1], key: match[2],
+             label: AUDIT_LABELS[match[2]] || match[2] };
+  return { group: "", groupLabel: "", key: field, label: field };
+}
+const AUDIT_KIND_TONE = { unchanged: "neutral", changed: "warn", added: "ok", removed: "ko" };
+function auditStatus(report) {
+  if (!report) return { text: "never audited", tone: "neutral" };
+  if (report.status === "pending") return { text: "running", tone: "blue" };
+  if (report.status === "failed") return { text: "failed", tone: "ko" };
+  if (report.discrepancies > 0)
+    return { text: report.discrepancies + (report.discrepancies === 1 ? " discrepancy" : " discrepancies"),
+             tone: "warn" };
+  return { text: report.status === "partial" ? "partial · no discrepancy" : "no discrepancy", tone: "ok" };
+}
+function auditStatusPill(report) { const s = auditStatus(report); return pill(s.text, s.tone); }
+// Map field -> entry for every discrepancy of a report (for the device page marks).
+function auditChanges(report) {
+  const map = {};
+  for (const entry of (report && report.entries) || [])
+    if (entry.kind !== "unchanged") map[entry.field] = entry;
+  return map;
+}
+function auditMark(changes, field) {
+  const entry = changes[field];
+  if (!entry) return "";
+  const title = entry.kind === "changed" ? "before the audit: " + (entry.before || "-")
+              : entry.kind === "added" ? "not on record before the audit" : "no longer reported by the card";
+  return '<span class="marks">' + pill(entry.kind === "changed" ? "changed" : entry.kind === "added" ? "new" : "removed",
+                                       AUDIT_KIND_TONE[entry.kind], title, "xs") + "</span>";
+}
+function auditText(value) {
+  if (value === undefined || value === null) return "";
+  if (Array.isArray(value)) return value.map(auditText).join(", ");
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
+function plmnText(hex6) {
+  if (!hex6 || hex6.length !== 6) return hex6 || "";
+  const d = hex6.split("");
+  let mnc = d[5] + d[4];
+  if (d[2].toUpperCase() !== "F") mnc += d[2];
+  return "MCC " + d[1] + d[0] + d[3] + " / MNC " + mnc;
+}
+// snapshot of a (demo) device record, same shape as the backend's
+function auditSnapshot(device) {
+  const snap = { card: {}, device: {}, euicc: {}, profiles: {} };
+  for (const [key, value] of Object.entries(device.info || {})) snap.card[key] = auditText(value);
+  if (device.rplmn) snap.device.rplmn = plmnText(device.rplmn);
+  if (device.euicc && device.euicc.signAlgo) snap.euicc.signAlgo = device.euicc.signAlgo;
+  if (device.euicc && device.euicc.signPubKey) snap.euicc.signPubKey = device.euicc.signPubKey;
+  (device.profiles || []).forEach((profile, index) => {
+    const members = {};
+    for (const [key, value] of Object.entries(profile)) if (key !== "iccid") members[key] = auditText(value);
+    snap.profiles[profile.iccid || ("#" + (index + 1))] = members;
+  });
+  return snap;
+}
+function profileSummary(iccid, profile) {
+  let name = profile.profileName || profile.profileNickname || profile.serviceProviderName || iccid;
+  let out = name;
+  if (profile.profileState) out += " · " + profile.profileState;
+  if (profile.serviceProviderName && profile.serviceProviderName !== name) out += " · " + profile.serviceProviderName;
+  return out;
+}
+function auditDiff(before, after, scope) {
+  const entries = [];
+  const compare = (b, a, prefix, step) => {
+    const keys = Array.from(new Set([...Object.keys(b || {}), ...Object.keys(a || {})])).sort();
+    for (const key of keys) {
+      const inB = b && key in b, inA = a && key in a;
+      const entry = { field: prefix + key, step: step };
+      if (inB) entry.before = b[key];
+      if (inA) entry.after = a[key];
+      entry.kind = inB && !inA ? "removed" : !inB && inA ? "added" : b[key] !== a[key] ? "changed" : "unchanged";
+      entries.push(entry);
+    }
+  };
+  if (!scope || scope.cardData !== false) {
+    compare(before.card, after.card, "card.", "edr");
+    compare(before.euicc, after.euicc, "euicc.", "edr");
+    compare(before.device, after.device, "device.", "edr");
+  }
+  if (!scope || scope.profiles !== false) {
+    const iccids = Array.from(new Set([...Object.keys(before.profiles || {}), ...Object.keys(after.profiles || {})])).sort();
+    for (const iccid of iccids) {
+      const inB = before.profiles && iccid in before.profiles, inA = after.profiles && iccid in after.profiles;
+      if (inB && inA) compare(before.profiles[iccid], after.profiles[iccid], "profile[" + iccid + "].", "psmo");
+      else if (inA) entries.push({ field: "profile[" + iccid + "]", kind: "added", after: profileSummary(iccid, after.profiles[iccid]), step: "psmo" });
+      else entries.push({ field: "profile[" + iccid + "]", kind: "removed", before: profileSummary(iccid, before.profiles[iccid]), step: "psmo" });
+    }
+  }
+  return entries;
+}
+
+/* ================================================================== *
+ * demo mode: a client side mock of the eIM operator surface
  *
  * Activated automatically when no eIM backend is reachable (e.g. when the
  * page is served as a plain static file, locally or on Bolt.new). The
  * dataset in demo-data.js was captured from a live onomondo-eim instance,
  * so raw result data and ASN.1 interpretations are authentic. Orders
  * created in demo mode are simulated locally: a fake eSIM "polls" a few
- * seconds later and completes them.
+ * seconds later and completes them. An audit is simulated the same way,
+ * with the card reporting slightly changed memory figures.
  * ================================================================== */
 let DEMO = false;
 let demoStore = null;
@@ -270,6 +738,21 @@ function initDemoStore() {
   if (main) main.firstSeen -= 15 * 86400;
   const other = demoStore.devices.find(d => d !== main);
   if (other) other.lastSeen = demoNow() - 2520; // "Recent"
+  // a completed audit of the main device, two hours ago: the card had
+  // reported an older firmware, more free memory and an enabled backup
+  // profile when it was initialized
+  if (main && main.info && Object.keys(main.info).length) {
+    const after = auditSnapshot(main);
+    const before = JSON.parse(JSON.stringify(after));
+    if (before.card.cardVersion) before.card.cardVersion = before.card.cardVersion.replace(/\d+$/, n => String(Math.max(0, parseInt(n, 10) - 1)));
+    if (before.card.freeNonVolatileMemory) before.card.freeNonVolatileMemory = String(parseInt(before.card.freeNonVolatileMemory, 10) + 3104);
+    delete before.card.svn;
+    const iccids = Object.keys(before.profiles);
+    if (iccids.length > 1 && before.profiles[iccids[1]].profileState) before.profiles[iccids[1]].profileState = "enabled";
+    demoFinishAudit(main, { resourceId: demoUuid(), facility: "audit", status: "new",
+        timestamp: String(demoNow() - 7200), resource: { eidValue: main.eidValue, order: { audit: { cardData: true, profiles: true } } },
+        outcome: [], rawData: null, interpretation: null, startedAt: demoNow() - 7230, steps: [] }, before, demoNow() - 7200);
+  }
 }
 
 function demoDevice(eid) {
@@ -324,6 +807,7 @@ function demoOutcome(facility, order) {
     case "deleteEim": return { deleteEimResult: "ok" };
     case "listEim": return captured("listEimResult") ||
         { listEimResult: { finalResult: "successResult", eimIdList: [{ eimId: demoStore.info.eimId }] } };
+    case "writeDefaultProfileConfig": return { ipaConfigResult: "ok" };
     default: return { procedureError: "badOrder" };
     }
   });
@@ -335,6 +819,78 @@ function demoTouchDevice(eid, event) {
     device.lastSeen = demoNow();
     device.lastEvent = event;
   }
+}
+
+// Complete a demo audit: compare the recorded snapshot with the device as
+// it is now and store the report on the order and the device.
+function demoFinishAudit(device, order, before, finishedAt) {
+  const scope = (order.resource.order.audit) || {};
+  const after = auditSnapshot(device);
+  const entries = auditDiff(before, after, scope);
+  const discrepancies = entries.filter(e => e.kind !== "unchanged").length;
+  const steps = order.steps.length ? order.steps.map(step => ({ facility: step.facility, resourceId: step.resourceId,
+      status: "done", resultClass: "success" }))
+    : [{ facility: "edr", resourceId: demoUuid(), status: "done", resultClass: "success" },
+       { facility: "psmo", resourceId: demoUuid(), status: "done", resultClass: "success" }];
+  order.auditReport = { startedAt: order.startedAt, finishedAt: finishedAt || demoNow(), status: "complete",
+                        discrepancies: discrepancies, checked: entries.length, steps: steps, entries: entries };
+  order.status = "done";
+  order.timestamp = String(finishedAt || demoNow());
+  order.outcome = [{ auditReport: order.auditReport }];
+  device.lastAudit = { resourceId: order.resourceId, report: order.auditReport };
+  if (!demoStore.orders.includes(order)) demoStore.orders.push(order);
+}
+
+// A demo audit: the audit order plus its two step orders; the fake eSIM
+// picks the steps up a few seconds later and reports slightly changed
+// memory figures, so the report has something to show.
+function demoCreateAudit(eid, audit) {
+  const device = demoDevice(eid);
+  const scope = { cardData: audit.cardData !== false, profiles: audit.profiles !== false };
+  const before = auditSnapshot(device);
+  const order = { facility: "audit", resourceId: demoUuid(), status: "new", timestamp: String(demoNow()),
+      resource: { eidValue: eid, order: { audit: scope } }, outcome: [], rawData: null, interpretation: null,
+      startedAt: demoNow(), steps: [] };
+  order.auditReport = { startedAt: order.startedAt, status: "pending", discrepancies: 0, checked: 0, steps: [], entries: [] };
+  const children = [];
+  if (scope.cardData) children.push({ facility: "edr", order: { edr: { tagList: "BF22A888A9A5A6" }, auditId: order.resourceId } });
+  if (scope.profiles) children.push({ facility: "psmo", order: { psmo: [{ listProfileInfo: { tagList: "5A9F709192959F269F679F7B" } }], auditId: order.resourceId } });
+  for (const child of children) {
+    const childOrder = { facility: child.facility, resourceId: demoUuid(), status: "new", timestamp: String(demoNow()),
+        resource: { eidValue: eid, order: child.order }, outcome: [], rawData: null, interpretation: null };
+    demoStore.orders.push(childOrder);
+    order.steps.push({ facility: child.facility, resourceId: childOrder.resourceId, order: childOrder });
+    order.auditReport.steps.push({ facility: child.facility, resourceId: childOrder.resourceId, status: "new" });
+  }
+  demoStore.orders.push(order);
+  order.steps.forEach((step, index) => {
+    setTimeout(() => {
+      if (!demoStore.orders.includes(order)) return;
+      step.order.status = "work"; step.order.timestamp = String(demoNow());
+      order.auditReport.steps[index].status = "work";
+      order.status = "work"; order.timestamp = String(demoNow());
+      demoTouchDevice(eid, "GET EIM PACKAGE REQUEST");
+    }, 3000 + index * 4000);
+    setTimeout(() => {
+      if (!demoStore.orders.includes(order)) return;
+      step.order.status = "done"; step.order.timestamp = String(demoNow());
+      step.order.outcome = demoOutcome(step.facility, step.order.resource.order);
+      order.auditReport.steps[index].status = "done";
+      order.auditReport.steps[index].resultClass = "success";
+      if (step.facility === "edr" && device && device.info) {
+        // what the card reports now: memory figures moved a little
+        if (device.info.freeNonVolatileMemory !== undefined)
+          device.info.freeNonVolatileMemory = Math.max(0, device.info.freeNonVolatileMemory - (512 + Math.floor(Math.random() * 2048)));
+        if (device.info.freeVolatileMemory !== undefined)
+          device.info.freeVolatileMemory = Math.max(0, device.info.freeVolatileMemory + Math.floor(Math.random() * 200) - 100);
+        demoTouchDevice(eid, "EUICC DATA RESPONSE");
+      } else {
+        demoTouchDevice(eid, "EUICC PACKAGE RESULT");
+      }
+      if (index === order.steps.length - 1) demoFinishAudit(device, order, before);
+    }, 6000 + index * 4000);
+  });
+  return order;
 }
 
 function demoApi(url, options) {
@@ -386,6 +942,13 @@ function demoApi(url, options) {
           consumerEuicc: true, signAlgo: "prime256v1", signPubKeySet: false },
           euiccType: "GSMA_SGP_32", eimId: demoStore.info.eimId });
     }
+    if (facility === "audit") {
+      const audit = (body.order && body.order.audit) || {};
+      if (audit.cardData === false && audit.profiles === false)
+        return demoResponse({ status: "error", message: "empty audit scope" }, 400);
+      const order = demoCreateAudit(eid, audit);
+      return demoResponse({ status: "created" }, 303, "/audit/lookup/" + order.resourceId);
+    }
     const order = { facility: facility, resourceId: demoUuid(), status: "new",
         timestamp: String(demoNow()), resource: { eidValue: eid, order: body.order },
         outcome: [], rawData: null, interpretation: null };
@@ -427,22 +990,105 @@ async function detectBackend() {
   DEMO = true;
   initDemoStore();
   document.getElementById("demoBanner").style.display = "";
+  setLive("demo");
 }
 
 let eimId = "eIM";
+let eimInfo = null;
 async function loadInfo() {
   try {
     const info = await (await apiFetch("/")).json();
+    eimInfo = info;
     eimId = info.eimId;
-    document.getElementById("eimInfo").textContent =
-        "eimId " + info.eimId + (info.eimIdType ? " (" + info.eimIdType + ")" : "") +
-        " · v" + info.vsn + (info.eimFqdn ? " · " + info.eimFqdn : "") +
-        (DEMO ? " · DEMO" : "");
     window.eimConfigurationData = info.eimConfigurationData;
     window.addInitialEimRequest = info.addInitialEimRequest;
   } catch (e) {
-    document.getElementById("eimInfo").textContent = "info endpoint unreachable";
+    eimInfo = null;
   }
+  renderSide();
+}
+
+/* ================================================================== *
+ * side panel: eIM identity, the device under test, actions, notices
+ * ================================================================== */
+let sideContext = null;   // {eid, device|null} while a device page is shown
+const notices = [];       // dismissable result cards, newest first
+let noticeSeq = 0;
+function notify(tone, title, html) {
+  notices.unshift({ id: ++noticeSeq, tone: tone, title: title, html: html });
+  notices.splice(6);
+  renderSide();
+}
+function dismissNotice(id) {
+  const index = notices.findIndex(n => n.id === id);
+  if (index >= 0) notices.splice(index, 1);
+  renderSide();
+}
+function setLive(state, text) {
+  const dot = document.getElementById("liveDot");
+  const label = document.getElementById("liveText");
+  dot.className = "dot " + (state === "on" ? "on" : state === "demo" ? "demo" : state === "off" ? "off" : "");
+  label.textContent = text || (state === "on" ? "live event stream" : state === "demo" ? "demo mode · simulated eSIM"
+                     : state === "off" ? "event stream lost · retrying" : "connecting…");
+}
+function renderSide() {
+  const side = document.getElementById("side");
+  let html = "";
+  // eIM identity
+  html += '<div class="block"><h4>' + icon("server", "xs") + ' eIM</h4><div class="idcard">';
+  if (eimInfo) {
+    html += '<div class="row"><span class="k">eimId</span><span class="v mono">' + escapeHtml(eimInfo.eimId) + "</span></div>";
+    if (eimInfo.eimIdType) html += '<div class="row"><span class="k">type</span><span class="v">' + escapeHtml(eimInfo.eimIdType) + "</span></div>";
+    if (eimInfo.eimFqdn) html += '<div class="row"><span class="k">FQDN</span><span class="v mono">' + escapeHtml(eimInfo.eimFqdn) + "</span></div>";
+    html += '<div class="row"><span class="k">version</span><span class="v">' + escapeHtml(eimInfo.vsn || "-") +
+            (DEMO ? " " + pill("DEMO", "warn", "captured dataset, simulated eSIM", "xs") : "") + "</span></div>";
+    if (eimInfo.smdpDefaultAddress)
+      html += '<div class="row"><span class="k">SM-DP+</span><span class="v mono">' + escapeHtml(eimInfo.smdpDefaultAddress) + "</span></div>";
+  } else {
+    html += '<div class="row"><span class="k">status</span><span class="v">info endpoint unreachable</span></div>';
+  }
+  html += "</div></div>";
+  // device under test
+  if (sideContext) {
+    const device = sideContext.device;
+    html += '<div class="block"><h4>' + icon("smartphone", "xs") + ' Device under test</h4><div class="idcard">' +
+            '<div class="row"><span class="k">EID</span><span class="v mono" title="' + escapeHtml(sideContext.eid) + '">' +
+            escapeHtml(sideContext.eid.slice(0, 12)) + "&hellip;</span></div>";
+    if (device) {
+      if (device.label) html += '<div class="row"><span class="k">label</span><span class="v">' + escapeHtml(device.label) + "</span></div>";
+      html += '<div class="row"><span class="k">connection</span><span class="v">' + connPill(device.secondsSinceLastSeen) + "</span></div>";
+      html += '<div class="row"><span class="k">last audit</span><span class="v">' +
+              auditStatusPill(device.lastAudit ? device.lastAudit.report : null) + "</span></div>";
+    } else {
+      html += '<div class="row"><span class="k">status</span><span class="v">unknown device</span></div>';
+    }
+    html += "</div></div>";
+  }
+  // actions
+  const eidPath = sideContext ? "/" + sideContext.eid : "";
+  html += '<div class="block"><h4>Actions</h4><div class="actions">' +
+          '<button class="btn primary" onclick="location.hash=\'#/create' + eidPath + '\'">' + icon("plus") + "Create order</button>" +
+          '<button class="btn accent" ' + (sideContext ? 'onclick="startAudit(\'' + sideContext.eid + '\')"'
+                                                       : 'disabled title="open a device page to audit it"') + ">" +
+          icon("audit") + "Audit device</button>" +
+          '<button class="btn" onclick="location.hash=\'#/orders' + eidPath + '\'">' + icon("orders") + "Orders" +
+          (sideContext ? " of this device" : "") + "</button>" +
+          '<button class="btn" onclick="location.hash=\'#/trace\'">' + icon("waypoints") + "Protocol trace</button>" +
+          "</div></div>";
+  // notices
+  if (notices.length) {
+    html += '<div class="block"><h4>Activity</h4>';
+    for (const notice of notices) {
+      html += '<div class="notice ' + notice.tone + '"><button class="x" onclick="dismissNotice(' + notice.id + ')" title="Dismiss">' +
+              icon("x", "sm") + '</button><div class="t">' + icon(notice.tone === "success" ? "checkcircle" : "alert") +
+              escapeHtml(notice.title) + "</div><p>" + notice.html + "</p></div>";
+    }
+    html += "</div>";
+  }
+  html += '<div class="foot">Devices appear on their first GetEimPackageRequest; the eIM then collects the card data and the ' +
+          "installed profiles. An audit re-runs that collection for a known device and reports every field that changed. " +
+          "Everything on this page travels as DER over the operator ASN.1 channel.</div>";
+  side.innerHTML = html;
 }
 
 /* ================================================================== *
@@ -460,6 +1106,9 @@ function route() {
       !ordersMatch && !createMatch && !traceMatch);
   document.getElementById("navOrders").classList.toggle("active", !!ordersMatch || !!createMatch);
   document.getElementById("navTrace").classList.toggle("active", !!traceMatch);
+  const contextEid = deviceMatch ? deviceMatch[1] : createMatch ? createMatch[1] : ordersMatch ? ordersMatch[1] : null;
+  if (!contextEid || !sideContext || sideContext.eid.toUpperCase() !== contextEid.toUpperCase())
+    sideContext = contextEid ? { eid: contextEid.toUpperCase(), device: null } : null;
   if (deviceMatch) {
     renderDevicePage(deviceMatch[1]);
     refreshTimer = setInterval(() => renderDevicePage(deviceMatch[1], true), 10000);
@@ -469,13 +1118,27 @@ function route() {
     renderTracePage(traceMatch[1] || null);
   } else if (ordersMatch) {
     renderOrdersPage(ordersMatch[1] || null);
-    refreshTimer = setInterval(() => { if (autoRefreshEnabled()) refreshOrders(); }, 10000);
+    refreshTimer = setInterval(() => refreshOrders(true), 10000);
   } else {
     renderDevicesPage();
     refreshTimer = setInterval(() => renderDevicesPage(true), 10000);
   }
+  if (contextEid && !deviceMatch) loadSideDevice(contextEid.toUpperCase());
+  renderSide();
+  document.getElementById("main").scrollTop = 0;
 }
 window.addEventListener("hashchange", route);
+
+// The side panel shows the device under test for the create/orders pages too.
+async function loadSideDevice(eid) {
+  try {
+    const response = await apiFetch("/device/info/" + eid);
+    if (response.ok && sideContext && sideContext.eid === eid) {
+      sideContext.device = await response.json();
+      renderSide();
+    }
+  } catch (e) { /* keep the panel as is */ }
+}
 
 /* ================================================================== *
  * live updates: long-poll the operator event stream and refresh the
@@ -483,13 +1146,23 @@ window.addEventListener("hashchange", route);
  * above only remain as a slow fallback (e.g. for the demo mode).
  * ================================================================== */
 let liveSinceId = 0;
+let liveReplay = true; // the first batch is the ring buffer history, not news
 async function liveLoop() {
   for (;;) {
     if (DEMO) return;
     try {
-      const batch = await OP.pollEvents(liveSinceId, 25000);
+      const batch = await OP.pollEvents(liveSinceId, liveReplay ? 0 : 25000);
       liveSinceId = batch.lastId;
+      setLive("on");
+      const replay = liveReplay;
+      liveReplay = false;
       if (batch.events.length === 0 && !batch.gap) continue;
+      if (!replay) {
+        for (const event of batch.events) {
+          if (event.kind === "orderState" && event.status === "done" && event.resourceId)
+            announceOrder(event.resourceId, event.facility, event.eidValue);
+        }
+      }
       const hash = location.hash || "#/";
       const deviceMatch = hash.match(/^#\/device\/([0-9A-Fa-f]+)/);
       if (deviceMatch) {
@@ -499,27 +1172,94 @@ async function liveLoop() {
       } else if (hash.match(/^#\/trace/)) {
         renderTracePage(traceOrderFilter, true);
       } else if (hash.match(/^#\/orders/)) {
-        if (autoRefreshEnabled()) refreshOrders();
+        refreshOrders(true);
       } else if (!hash.match(/^#\/create/)) {
         renderDevicesPage(true);
       }
     } catch (e) {
+      setLive("off");
       await new Promise(resolve => setTimeout(resolve, 3000));
     }
   }
+}
+
+// A finished order becomes a result card in the side panel.
+async function announceOrder(resourceId, facility, eid) {
+  try {
+    const order = await OP.getOrder(resourceId);
+    if (!order || order.auditId) return; // an audit step is reported by its audit
+    const link = ' <a href="#/orders/' + order.eidValue + '">orders</a>';
+    if (order.facility === "audit" && order.auditReport) {
+      const s = auditStatus(order.auditReport);
+      notify(order.auditReport.status === "complete" ? (order.auditReport.discrepancies ? "warning" : "success") : "error",
+             "Audit " + order.auditReport.status,
+             escapeHtml(s.text) + " in " + order.auditReport.checked + " fields on " +
+             '<a href="#/device/' + order.eidValue + '">' + escapeHtml(order.eidValue.slice(0, 10)) + "&hellip;</a>" + link);
+      return;
+    }
+    const ok = order.resultClass === "success" || order.resultClass === "partialSuccess";
+    notify(ok ? "success" : "error", "Order " + order.facility + " done",
+           escapeHtml(order.resultClass) + " &middot; " + escapeHtml(shortId(order.resourceId)) + " on " +
+           '<a href="#/device/' + order.eidValue + '">' + escapeHtml(order.eidValue.slice(0, 10)) + "&hellip;</a>" + link);
+  } catch (e) { /* the order list shows it anyway */ }
+  void facility; void eid;
 }
 
 /* ================================================================== *
  * protocol trace page (live ESipa/ES9+ message timeline)
  * ================================================================== */
 let traceOrderFilter = null;
+let traceTextFilter = "";
 const traceExpanded = new Set();
+let traceEntries = [];
 
 function toggleTraceRow(id) {
   if (traceExpanded.has(id)) traceExpanded.delete(id); else traceExpanded.add(id);
-  renderTracePage(traceOrderFilter, true);
+  renderTraceRows();
 }
-
+const DIRECTIONS = {
+  esipaRx: { label: "IPA &rarr; eIM", tone: "blue", icon: "arrowright" },
+  esipaTx: { label: "eIM &rarr; IPA", tone: "purple", icon: "arrowleft" },
+  es9pTx: { label: "eIM &rarr; SM-DP+", tone: "warn", icon: "arrowright" },
+  es9pRx: { label: "SM-DP+ &rarr; eIM", tone: "warn", icon: "arrowleft" },
+};
+function dirBadge(direction) {
+  const d = DIRECTIONS[direction];
+  return d ? pill(icon(d.icon, "xs") + d.label, d.tone) : kb(direction);
+}
+function renderTraceRows() {
+  const container = document.getElementById("traceRows");
+  if (!container) return;
+  const filtered = traceEntries.filter(entry => matchesFilter(traceTextFilter, entry.name, entry.eidValue,
+      entry.resourceId, entry.direction, DIRECTIONS[entry.direction] && DIRECTIONS[entry.direction].label, entry.der));
+  const hint = document.getElementById("traceHint");
+  if (hint) hint.textContent = filtered.length + " of " + traceEntries.length + " messages · click a line to unfold its DER and ASN.1 tree";
+  if (!filtered.length) {
+    container.innerHTML = emptyState("activity", traceEntries.length ? "No message matches the filter" : "No protocol message recorded yet",
+                                     traceEntries.length ? "" : "every ESipa / ES9+ message appears here the moment the eSIM talks to the eIM");
+    return;
+  }
+  let rows = "";
+  for (const entry of filtered) {
+    const open = traceExpanded.has(entry.id);
+    rows += '<tr class="row' + (open ? " open" : "") + '" onclick="toggleTraceRow(' + entry.id + ')">' +
+        '<td class="chev">' + icon("chevron", "sm") + "</td>" +
+        '<td class="t">' + fmtDate(entry.ts) + "</td>" +
+        "<td>" + dirBadge(entry.direction) + "</td>" +
+        '<td><b>' + escapeHtml(entry.name) + "</b></td>" +
+        '<td class="m">' + (entry.eidValue ? '<a href="#/device/' + entry.eidValue + '" onclick="event.stopPropagation()">' +
+            entry.eidValue.slice(0, 10) + "&hellip;</a>" : dash) + "</td>" +
+        '<td class="m">' + (entry.resourceId ? '<a href="#/trace/' + entry.resourceId + '" onclick="event.stopPropagation()">' +
+            shortId(entry.resourceId) + "</a>" : dash) + "</td>" +
+        '<td class="num">' + (entry.der.length / 2) + " B</td></tr>";
+    if (open)
+      rows += '<tr class="detail"><td colspan="7"><div class="detail">' + hexDump(entry.der, entry.name) +
+              treeTable(derTree(entry.der)) + "</div></td></tr>";
+  }
+  container.innerHTML = '<div class="card"><div class="tblwrap"><table class="tbl"><thead><tr><th></th><th>Time</th>' +
+      "<th>Direction</th><th>Message</th><th>EID</th><th>Order</th><th class=\"r\">Size</th></tr></thead><tbody>" + rows +
+      "</tbody></table></div></div>";
+}
 async function renderTracePage(resourceId, silent) {
   traceOrderFilter = resourceId;
   let entries = [];
@@ -527,81 +1267,249 @@ async function renderTracePage(resourceId, silent) {
     entries = await OP.getTrace(resourceId || null, null, 0);
   } catch (e) { if (silent) return; }
   entries.reverse(); // newest first
-  const dirBadge = d =>
-      d === "esipaRx" ? '<span class="badge work">IPA &#8594; eIM</span>' :
-      d === "esipaTx" ? '<span class="badge done-ok">eIM &#8594; IPA</span>' :
-      d === "es9pTx" ? '<span class="badge new">eIM &#8594; SM-DP+</span>' :
-      '<span class="chip">' + escapeHtml(d) + "</span>";
-  let rows = "";
-  for (const entry of entries) {
-    const open = traceExpanded.has(entry.id);
-    let detail = "";
-    if (open) {
-      let tree = "";
-      try {
-        tree = '<ul class="tree">' +
-               renderTree(TLV.tree(TLV.parseAll(TLV.unhex(entry.der)))) + "</ul>";
-      } catch (e) { tree = ""; }
-      detail = '<tr><td colspan="6"><pre class="hex">' + escapeHtml(entry.der) +
-               "</pre>" + tree + "</td></tr>";
-    }
-    rows += '<tr style="cursor:pointer" onclick="toggleTraceRow(' + entry.id + ')">' +
-        "<td>" + fmtDate(entry.ts) + "</td>" +
-        "<td>" + dirBadge(entry.direction) + "</td>" +
-        "<td>" + escapeHtml(entry.name) + "</td>" +
-        '<td class="mono">' + (entry.eidValue ? '<a href="#/device/' + entry.eidValue + '">' +
-            entry.eidValue.slice(0, 10) + "&hellip;</a>" : dash) + "</td>" +
-        '<td class="mono">' + (entry.resourceId ? '<a href="#/trace/' + entry.resourceId + '">' +
-            entry.resourceId.slice(0, 8) + "&hellip;</a>" : dash) + "</td>" +
-        "<td>" + (entry.der.length / 2) + " B</td></tr>" + detail;
+  traceEntries = entries;
+  if (!document.getElementById("traceRows") || !silent) {
+    document.getElementById("main").innerHTML =
+        '<div class="crumbs"><a href="#/">Devices</a><span class="sep">&rsaquo;</span>Protocol trace' +
+        (resourceId ? '<span class="sep">&rsaquo;</span><span class="mono">' + escapeHtml(resourceId) + "</span>" : "") + "</div>" +
+        '<div class="pagehead"><h2>' + icon("activity") + 'Protocol trace</h2>' +
+        (resourceId ? pill("order " + escapeHtml(shortId(resourceId)), "blue") +
+            '<button class="btn sm" onclick="location.hash=\'#/trace\'">show all</button>' : "") +
+        '<div class="head-actions">' +
+        '<button class="btn" onclick="renderTracePage(traceOrderFilter)">' + icon("refresh") + "Refresh</button></div></div>" +
+        '<div class="toolbar"><div class="filter">' + icon("search") +
+        '<input type="text" id="traceFilter" placeholder="Filter messages (name, EID, order, direction, hex)…" value="' +
+        escapeHtml(traceTextFilter) + '" oninput="traceTextFilter=this.value;renderTraceRows()"></div>' +
+        '<span class="hint" id="traceHint"></span></div>' +
+        '<div id="traceRows"></div>';
   }
-  document.getElementById("main").innerHTML =
-      '<div class="crumbs">&#127968; <a href="#/">Devices</a> &nbsp;&#8250;&nbsp; Protocol trace' +
-      (resourceId ? ' &nbsp;&#8250;&nbsp; order ' + resourceId : "") + "</div>" +
-      '<div class="pagehead"><h2>Protocol trace</h2><span class="spacer"></span>' +
-      (resourceId ? '<button onclick="location.hash=\'#/trace\'">show all</button>' : "") +
-      '<span class="hint">live &mdash; every ESipa / ES9+ message; click a row for DER + ASN.1</span>' +
-      '<button onclick="renderTracePage(traceOrderFilter)">&#8635; Refresh</button></div>' +
-      '<div class="panel"><div class="body" style="padding-top:8px">' +
-      (entries.length
-          ? '<table class="list"><tr><th>Time</th><th>Direction</th><th>Message</th>' +
-            "<th>EID</th><th>Order</th><th>Size</th></tr>" + rows + "</table>"
-          : '<div class="empty">no protocol messages recorded yet</div>') +
-      "</div></div>";
+  renderTraceRows();
 }
 
 /* ================================================================== *
  * devices list (home)
  * ================================================================== */
+let devicesFilter = "";
+let devicesCache = [];
+function renderDeviceRows() {
+  const container = document.getElementById("deviceRows");
+  if (!container) return;
+  const filtered = devicesCache.filter(device => matchesFilter(devicesFilter, device.eidValue, device.label, device.lastEvent,
+      connState(device.secondsSinceLastSeen).text, device.lastAudit && auditStatus(device.lastAudit.report).text));
+  const hint = document.getElementById("devicesHint");
+  if (hint) hint.textContent = filtered.length + " of " + devicesCache.length + " devices";
+  if (!filtered.length) {
+    container.innerHTML = '<div class="card">' + emptyState("smartphone",
+        devicesCache.length ? "No device matches the filter" : "No devices yet",
+        devicesCache.length ? "" : "waiting for the first eSIM to poll this eIM with a GetEimPackageRequest") + "</div>";
+    return;
+  }
+  let rows = "";
+  for (const device of filtered) {
+    const profiles = device.profiles || [];
+    const enabled = profiles.filter(p => p.profileState === "enabled").length;
+    const report = device.lastAudit ? device.lastAudit.report : null;
+    rows += '<tr class="row" onclick="location.hash=\'#/device/' + device.eidValue + '\'">' +
+        '<td class="m"><a href="#/device/' + device.eidValue + '">' + device.eidValue + "</a></td>" +
+        "<td>" + (device.label ? escapeHtml(device.label) : dash) + "</td>" +
+        "<td>" + connPill(device.secondsSinceLastSeen) + "</td>" +
+        '<td class="hint">' + escapeHtml(device.lastEvent || "-") + "</td>" +
+        '<td class="t">' + fmtAgo(device.secondsSinceLastSeen) + "</td>" +
+        '<td class="t">' + fmtDate(device.firstSeen) + "</td>" +
+        '<td class="num">' + (profiles.length ? profiles.length + '<span class="dim"> · ' + enabled + " on</span>" : dash) + "</td>" +
+        "<td>" + (report ? auditStatusPill(report) + (report.finishedAt ? ' <span class="hint">' + fmtAgo(demoNow() - report.finishedAt) + "</span>" : "")
+                         : dash) + "</td></tr>";
+  }
+  container.innerHTML = '<div class="card"><div class="tblwrap"><table class="tbl"><thead><tr><th>EID</th><th>Label</th>' +
+      "<th>Connection</th><th>Last event</th><th>Last seen</th><th>First connection</th><th class=\"r\">Profiles</th>" +
+      "<th>Last audit</th></tr></thead><tbody>" + rows + "</tbody></table></div></div>";
+}
 async function renderDevicesPage(silent) {
   let devices = [];
   try {
     devices = (await (await apiFetch("/device/list")).json()).devices || [];
   } catch (e) { if (silent) return; }
-  let rows = "";
-  for (const device of devices) {
-    const profiles = (device.profiles || []).length;
-    rows += "<tr>" +
-        '<td><a href="#/device/' + device.eidValue + '">' + device.eidValue + "</a></td>" +
-        "<td>" + (device.label ? escapeHtml(device.label) : dash) + "</td>" +
-        "<td>" + connBadge(device.secondsSinceLastSeen) + "</td>" +
-        '<td class="hint">' + escapeHtml(device.lastEvent || "-") + "</td>" +
-        "<td>" + fmtAgo(device.secondsSinceLastSeen) + "</td>" +
-        "<td>" + fmtDate(device.firstSeen) + "</td>" +
-        "<td>" + (profiles || dash) + "</td>" +
-        "</tr>";
+  devicesCache = devices;
+  const live = devices.filter(d => d.secondsSinceLastSeen !== null && d.secondsSinceLastSeen < 120).length;
+  const profiles = devices.reduce((n, d) => n + (d.profiles || []).length, 0);
+  const audited = devices.filter(d => d.lastAudit).length;
+  const flagged = devices.filter(d => d.lastAudit && d.lastAudit.report.discrepancies > 0).length;
+  const stats = '<div class="stats">' +
+      statTile("Devices", devices.length, "known to this eIM") +
+      statTile("Live now", live, "polled within the last 2 minutes") +
+      statTile("Profiles", profiles, "installed profiles reported by listProfileInfo") +
+      statTile("Audited", audited + (flagged ? ' <span class="pill warn xs">' + flagged + " with discrepancies</span>" : ""),
+               audited ? "devices with a completed audit" : "no audit run yet") +
+      "</div>";
+  if (!document.getElementById("deviceRows") || !silent) {
+    document.getElementById("main").innerHTML =
+        '<div class="crumbs">Devices</div>' +
+        '<div class="pagehead"><h2>' + icon("smartphone") + 'Devices</h2>' +
+        '<span class="hint">devices appear automatically on their first GetEimPackageRequest</span>' +
+        '<div class="head-actions">' +
+        '<button class="btn" onclick="renderDevicesPage()">' + icon("refresh") + "Refresh</button>" +
+        '<button class="btn primary" onclick="location.hash=\'#/create\'">' + icon("plus") + "Create order</button></div></div>" +
+        '<div id="deviceStats"></div>' +
+        '<div class="toolbar"><div class="filter">' + icon("search") +
+        '<input type="text" id="devicesFilter" placeholder="Filter devices (EID, label, event, connection, audit)…" value="' +
+        escapeHtml(devicesFilter) + '" oninput="devicesFilter=this.value;renderDeviceRows()"></div>' +
+        '<span class="hint" id="devicesHint"></span></div>' +
+        '<div id="deviceRows"></div>';
   }
-  document.getElementById("main").innerHTML =
-      '<div class="crumbs">&#127968; Devices</div>' +
-      '<div class="pagehead"><h2>Devices</h2><span class="spacer"></span>' +
-      '<span class="hint">devices appear automatically on their first GetEimPackageRequest</span>' +
-      '<button onclick="renderDevicesPage()">&#8635; Refresh</button></div>' +
-      '<div class="panel"><div class="body" style="padding-top:8px">' +
-      (devices.length
-          ? '<table class="list"><tr><th>EID</th><th>Label</th><th>Connection</th><th>Last Event</th>' +
-            "<th>Last seen</th><th>First Connection</th><th>Profiles</th></tr>" + rows + "</table>"
-          : '<div class="empty">no devices yet &mdash; waiting for the first eSIM to poll this eIM</div>') +
-      "</div></div>";
+  document.getElementById("deviceStats").innerHTML = stats;
+  renderDeviceRows();
+}
+
+/* ================================================================== *
+ * audit report (shared by the device page and the orders page)
+ * ================================================================== */
+const auditShowAll = new Set();       // report keys showing unchanged fields too
+const auditReports = {};              // key -> {report, eid, resourceId} for the exports
+function toggleAuditAll(key, on) {
+  if (on) auditShowAll.add(key); else auditShowAll.delete(key);
+  const box = document.getElementById("audit-" + key);
+  const data = auditReports[key];
+  if (box && data) box.innerHTML = auditReportView(data.report, { key: key, eid: data.eid, resourceId: data.resourceId });
+}
+function stepPill(step) {
+  const label = step.facility === "edr" ? "card data" : step.facility === "psmo" ? "profiles" : step.facility;
+  let text, tone;
+  if (step.status === "done") {
+    const ok = step.resultClass === "success";
+    text = ok ? "done" : (step.resultClass || "failed");
+    tone = ok ? "ok" : "ko";
+  } else if (step.status === "work") { text = "on the card"; tone = "blue"; }
+  else if (step.status === "deleted") { text = "removed"; tone = "ko"; }
+  else { text = "waiting for poll"; tone = "warn"; }
+  return '<span class="chip"><span class="l">' + escapeHtml(label) + "</span>" + pill(text, tone) + "</span>";
+}
+function auditValue(value, cls) {
+  if (value === undefined || value === null || value === "") return '<span class="dim">&ndash;</span>';
+  const text = String(value);
+  if (text.length > 40)
+    return '<span class="longval" title="' + escapeHtml(text) + '">' + escapeHtml(text) + "</span>" + copyBtn(text);
+  return escapeHtml(text);
+}
+function auditReportView(report, opts) {
+  const key = opts.key;
+  auditReports[key] = { report: report, eid: opts.eid, resourceId: opts.resourceId };
+  const status = auditStatus(report);
+  let html = '<div class="audit-sum">' + pill(status.text, status.tone) +
+      (report.status !== "pending"
+          ? '<span class="big">' + report.discrepancies + "</span> discrepanc" + (report.discrepancies === 1 ? "y" : "ies") +
+            " in <b>" + report.checked + "</b> compared fields"
+          : "the card re-reads its data with its next polls") +
+      '<span class="hint">started ' + fmtDate(report.startedAt) +
+      (report.finishedAt ? " &middot; finished " + fmtDate(report.finishedAt) : "") + "</span>" +
+      (opts.resourceId ? '<span class="hint mono">order ' + escapeHtml(shortId(opts.resourceId)) + "</span>" : "") +
+      "</div>";
+  if (report.steps && report.steps.length)
+    html += '<div class="audit-steps">' + report.steps.map(stepPill).join("") + "</div>";
+  if (report.status === "pending" || !report.entries) {
+    if (report.status !== "pending")
+      html += '<div class="hint" style="margin-top:6px">no comparison recorded for this audit</div>';
+    return html;
+  }
+  const showAll = auditShowAll.has(key);
+  const entries = showAll ? report.entries : report.entries.filter(e => e.kind !== "unchanged");
+  const failedSteps = (report.steps || []).filter(s => !(s.status === "done" && s.resultClass === "success")).map(s => s.facility);
+  html += '<div class="toolbar" style="margin:10px 0 8px">' +
+      '<button class="tog' + (!showAll ? " on" : "") + '" onclick="toggleAuditAll(\'' + key + '\', false)">' +
+      icon("compare", "xs") + "Discrepancies only</button>" +
+      '<button class="tog' + (showAll ? " on" : "") + '" onclick="toggleAuditAll(\'' + key + '\', true)">All ' +
+      report.checked + " fields</button>" +
+      (failedSteps.length ? pill("not verified: " + failedSteps.map(f => f === "edr" ? "card data" : "profiles").join(", "), "ko",
+                                 "these steps did not complete, their fields were not re-read") : "") +
+      '<span class="spacer"></span>' +
+      '<button class="btn sm" onclick="exportAudit(\'' + key + '\', \'txt\')">' + icon("download", "sm") + "Report (.txt)</button>" +
+      '<button class="btn sm" onclick="exportAudit(\'' + key + '\', \'json\')">' + icon("braces", "sm") + "JSON</button></div>";
+  if (!entries.length) {
+    html += '<div class="hint" style="padding:6px 0 4px">' + (report.checked
+        ? "no discrepancy &mdash; every field the card reports matches the record"
+        : "nothing was compared") + "</div>";
+    return html;
+  }
+  let rows = "", lastGroup = null;
+  for (const entry of entries) {
+    const f = auditField(entry.field);
+    if (f.group !== lastGroup) {
+      rows += '<tr class="grp"><td colspan="5">' + escapeHtml(f.groupLabel) +
+              (failedSteps.includes(entry.step) ? " " + pill("not verified", "ko", "", "xs") : "") + "</td></tr>";
+      lastGroup = f.group;
+    }
+    rows += '<tr class="' + (entry.kind !== "unchanged" ? "diff" : "") + '"><td class="f">' + escapeHtml(f.label) +
+            (f.key && f.label !== f.key ? ' <span class="dim mono">' + escapeHtml(f.key) + "</span>" : "") + "</td>" +
+            "<td>" + pill(entry.kind, AUDIT_KIND_TONE[entry.kind]) + "</td>" +
+            '<td class="b">' + auditValue(entry.before) + "</td>" +
+            '<td class="a">' + auditValue(entry.after) + "</td>" +
+            "<td>" + (entry.step ? facilityBadge(entry.step) : "") + "</td></tr>";
+  }
+  html += '<div class="tblwrap"><table class="tbl audit"><thead><tr><th>Field</th><th>Change</th><th>Before (on record)</th>' +
+          "<th>After (card)</th><th>Step</th></tr></thead><tbody>" + rows + "</tbody></table></div>";
+  return html;
+}
+function exportAudit(key, kind) {
+  const data = auditReports[key];
+  if (!data) return;
+  const report = data.report;
+  const stamp = (report.finishedAt || report.startedAt || demoNow());
+  const name = "audit-" + (data.eid || "device") + "-" + fmtDate(stamp).replace(/[- :]/g, "") + "." + kind;
+  let content;
+  if (kind === "json") {
+    content = JSON.stringify({ eid: data.eid, resourceId: data.resourceId, eimId: eimId, report: report }, null, 2);
+  } else {
+    const lines = ["onomondo-eim audit report", "=========================", "",
+                   "Device (EID):  " + (data.eid || "-"), "Audit order:   " + (data.resourceId || "-"),
+                   "eIM:           " + eimId, "Started:       " + fmtDate(report.startedAt),
+                   "Finished:      " + (report.finishedAt ? fmtDate(report.finishedAt) : "-"),
+                   "Status:        " + report.status + ", " + report.discrepancies + " discrepancies in " + report.checked + " compared fields", ""];
+    if (report.steps && report.steps.length) {
+      lines.push("Steps:");
+      for (const step of report.steps)
+        lines.push("  " + step.facility.padEnd(6) + step.resourceId.padEnd(38) + step.status + (step.resultClass ? " (" + step.resultClass + ")" : ""));
+      lines.push("");
+    }
+    lines.push("Discrepancies:");
+    const diffs = (report.entries || []).filter(e => e.kind !== "unchanged");
+    if (!diffs.length) lines.push("  none - every compared field matches the record");
+    for (const e of diffs)
+      lines.push("  " + e.kind.toUpperCase().padEnd(10) + e.field.padEnd(48) + (e.before !== undefined ? e.before : "-") + "  ->  " + (e.after !== undefined ? e.after : "-"));
+    lines.push("", "All compared fields:");
+    for (const e of report.entries || [])
+      lines.push("  " + e.kind.padEnd(10) + e.field.padEnd(48) + (e.before !== undefined ? e.before : "-") + "  |  " + (e.after !== undefined ? e.after : "-"));
+    content = lines.join("\n") + "\n";
+  }
+  const blob = new Blob([content], { type: kind === "json" ? "application/json" : "text/plain" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  notify("success", "Report exported", escapeHtml(name));
+}
+
+// Create an audit order for the device (both steps unless a scope is given).
+async function startAudit(eid, scope) {
+  const order = { audit: scope || { cardData: true, profiles: true } };
+  try {
+    const response = await apiFetch("/audit/create/", { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ eidValue: eid.toUpperCase(), order: order }) });
+    if (!response.ok && response.status !== 303) {
+      let detail = "";
+      try { detail = (await response.json()).message || ""; } catch (e) {}
+      throw detail || ("server answered HTTP " + response.status);
+    }
+    const match = (response.url || "").match(/\/lookup\/([0-9a-f-]+)/);
+    notify("success", "Audit started", "the next polls of " + '<a href="#/device/' + eid + '">' + escapeHtml(eid.slice(0, 10)) +
+           "&hellip;</a> re-read " + (order.audit.cardData !== false && order.audit.profiles !== false ? "the card data and the installed profiles"
+           : order.audit.profiles === false ? "the card data" : "the installed profiles") +
+           (match ? " &middot; order " + escapeHtml(shortId(match[1])) : "") + ' &middot; <a href="#/orders/' + eid + '">orders</a>');
+    if ((location.hash || "").match(/^#\/device\//)) renderDevicePage(eid, true);
+    return match ? match[1] : null;
+  } catch (error) {
+    notify("error", "Audit not started", escapeHtml(String(error)));
+    return null;
+  }
 }
 
 /* ================================================================== *
@@ -609,12 +1517,10 @@ async function renderDevicesPage(silent) {
  * ================================================================== */
 function tickItem(label, on) {
   return '<div class="item"><span>' + escapeHtml(label) + "</span>" +
-         (on ? '<span class="tick">&#10004;</span>' : '<span class="cross">&#10008;</span>') +
-         "</div>";
+         (on ? icon("check", "sm") : icon("x", "sm no")) + "</div>";
 }
 function valueItem(label, value) {
-  return '<div class="item"><span>' + escapeHtml(label) + '</span><span style="color:var(--text);font-weight:600">' +
-         value + "</span></div>";
+  return '<div class="item"><span>' + escapeHtml(label) + '</span><span class="val">' + value + "</span></div>";
 }
 
 async function editLabel(eid, current) {
@@ -625,90 +1531,106 @@ async function editLabel(eid, current) {
   renderDevicePage(eid);
 }
 
+// Audit orders of the device (newest first) - a running one takes the
+// place of the last completed report on the device page.
+async function fetchAuditOrders(eid) {
+  if (DEMO) {
+    return demoStore.orders.filter(o => o.facility === "audit" && o.resource.eidValue === eid)
+        .map(o => ({ resourceId: o.resourceId, status: o.status, timestamp: parseInt(o.timestamp, 10), auditReport: o.auditReport }))
+        .sort((a, b) => b.timestamp - a.timestamp);
+  }
+  const orders = await OP.listOrders("audit");
+  return orders.filter(o => o.eidValue.toUpperCase() === eid.toUpperCase()).sort((a, b) => b.timestamp - a.timestamp);
+}
+
 async function renderDevicePage(eid, silent) {
-  let device = null;
+  eid = eid.toUpperCase();
+  let device = null, audits = [];
   try {
     const response = await apiFetch("/device/info/" + eid);
     if (response.ok) device = await response.json();
+    audits = await fetchAuditOrders(eid);
   } catch (e) { if (silent) return; }
+  sideContext = { eid: eid, device: device };
+  renderSide();
 
-  const crumbs = '<div class="crumbs">&#127968; <a href="#/">Devices</a> &nbsp;&#8250;&nbsp; EID: ' +
-                 eid + "</div>";
-  const head = '<div class="pagehead"><h2>EID: ' + eid + "</h2>" +
-      '<span class="spacer"></span>' +
-      '<button onclick="renderDevicePage(\'' + eid + '\')">&#8635; Refresh</button>' +
-      '<button onclick="location.hash=\'#/orders/' + eid + '\'">Orders</button>' +
-      '<button class="primary" onclick="location.hash=\'#/create/' + eid + '\'">&#10753; Create order</button>' +
-      "</div>";
-
+  const crumbs = '<div class="crumbs"><a href="#/">Devices</a><span class="sep">&rsaquo;</span><span class="mono">' + eid + "</span></div>";
   if (!device) {
-    document.getElementById("main").innerHTML = crumbs + head +
-        '<div class="panel"><div class="body"><div class="empty">device unknown &mdash; it will appear ' +
-        "here after its first GetEimPackageRequest</div></div></div>";
+    document.getElementById("main").innerHTML = crumbs +
+        '<div class="pagehead"><h2>' + icon("smartphone") + '<span class="eid">' + eid + "</span></h2></div>" +
+        '<div class="card">' + emptyState("smartphone", "Device unknown",
+            "it will appear here after its first GetEimPackageRequest") + "</div>";
     return;
   }
 
   const info = device.info || {};
   const euicc = device.euicc || {};
+  const running = audits.find(a => a.status !== "done");
+  const lastAudit = device.lastAudit || null;
+  const changes = auditChanges(lastAudit ? lastAudit.report : null);
+  const mark = field => auditMark(changes, field);
+  const profiles = device.profiles || [];
+  const enabled = profiles.filter(p => p.profileState === "enabled").length;
 
-  /* ---- Overall information ---- */
-  let overall = '<table class="kv">';
-  overall += kvRow("EID", '<span class="mono">' + device.eidValue + "</span>");
-  overall += kvRow("Card version", info.cardVersion ? escapeHtml(info.cardVersion) : dash);
-  overall += kvRow("IMEI", info.imei ? '<span class="mono">' + escapeHtml(info.imei) + "</span>" : dash);
-  overall += kvRow("MSISDN", dash);
-  overall += kvRow("IMSI", dash);
-  overall += kvRow("Supported protocol(s)",
-      (info.supportedProtocols || []).length ? escapeHtml(info.supportedProtocols.join(", ")) : dash);
-  overall += kvRow("IPA version", info.ipaVersion ? escapeHtml(info.ipaVersion) : dash);
-  overall += kvRow("IPA mode", info.ipaMode ? escapeHtml(info.ipaMode) : dash);
-  overall += kvRow("Non Volatile Free Memory",
-      info.freeNonVolatileMemory !== undefined ? info.freeNonVolatileMemory : dash);
-  overall += kvRow("Volatile Free Memory",
-      info.freeVolatileMemory !== undefined ? info.freeVolatileMemory : dash);
-  overall += kvRow("Order Routed To", escapeHtml(device.eimId || eimId));
-  overall += kvRow("Custom label", (device.label ? escapeHtml(device.label) : dash) +
-      ' <button class="small" onclick="editLabel(\'' + eid + "', '" +
-      escapeHtml(device.label || "") + '\')">&#9998;</button>');
-  overall += "</table>";
+  const head = '<div class="pagehead"><h2>' + icon("smartphone") + '<span class="eid">' + eid + "</span>" + copyBtn(eid, "Copy EID") + "</h2>" +
+      (device.label ? '<span class="pill blue">' + escapeHtml(device.label) + "</span>" : "") +
+      '<button class="btn link sm" onclick="editLabel(\'' + eid + "', '" + escapeHtml(device.label || "") + '\')" title="Edit the custom label">' +
+      icon("pencil", "sm") + "</button>" +
+      connPill(device.secondsSinceLastSeen) +
+      (info.ipaMode ? kb(info.ipaMode, "teal") : "") + (info.ipaVersion ? kb("IPA " + info.ipaVersion, "neutral") : "") +
+      (running ? pill(icon("radio", "xs") + "audit running", "blue") : "") +
+      '<div class="head-actions">' +
+      '<button class="btn" onclick="renderDevicePage(\'' + eid + '\')">' + icon("refresh") + "Refresh</button>" +
+      '<button class="btn" onclick="location.hash=\'#/orders/' + eid + '\'">' + icon("orders") + "Orders</button>" +
+      '<button class="btn accent" onclick="startAudit(\'' + eid + '\')"' + (running ? ' disabled title="an audit is already running"' : "") + ">" +
+      icon("audit") + "Audit device</button>" +
+      '<button class="btn primary" onclick="location.hash=\'#/create/' + eid + '\'">' + icon("plus") + "Create order</button>" +
+      "</div></div>";
+
+  const conn = connState(device.secondsSinceLastSeen);
+  const stats = '<div class="stats">' +
+      statTile("Connection", pill(conn.text, conn.tone) + '<span style="font-size:13px;color:var(--muted)">' + fmtAgo(device.secondsSinceLastSeen) + "</span>",
+               escapeHtml(device.lastEvent || "no event yet")) +
+      statTile("Profiles", profiles.length, profiles.length ? enabled + " enabled · " + (profiles.length - enabled) + " disabled" : "not collected yet") +
+      statTile("Free memory", info.freeNonVolatileMemory !== undefined ? fmtBytes(info.freeNonVolatileMemory) : "&ndash;",
+               info.freeVolatileMemory !== undefined ? "non-volatile · " + fmtBytes(info.freeVolatileMemory) + " volatile" : "from extCardResource") +
+      statTile("Last audit", running ? pill("running", "blue") : (lastAudit ? auditStatusPill(lastAudit.report) : '<span class="dim">never</span>'),
+               running ? "started " + fmtDate(running.auditReport ? running.auditReport.startedAt : running.timestamp)
+                       : lastAudit ? "finished " + fmtDate(lastAudit.report.finishedAt) + " · " + lastAudit.report.checked + " fields compared"
+                                   : "run an audit to verify the record against the card") +
+      "</div>";
+
+  /* ---- Card identity ---- */
+  let identity = '<table class="kv">';
+  identity += kvRow("EID", eid, "m");
+  identity += kvRow("Card version (firmware)", (info.cardVersion ? escapeHtml(info.cardVersion) : dash) + mark("card.cardVersion"));
+  identity += kvRow("Profile version", (info.profileVersion ? escapeHtml(info.profileVersion) : dash) + mark("card.profileVersion"));
+  identity += kvRow("SVN", (info.svn ? escapeHtml(info.svn) : dash) + mark("card.svn"));
+  identity += kvRow("IMEI", (info.imei ? '<span class="mono">' + escapeHtml(info.imei) + "</span>" : dash) + mark("card.imei"));
+  identity += kvRow("TAC", (info.tac ? '<span class="mono">' + escapeHtml(info.tac) + "</span>" : dash) + mark("card.tac"));
+  identity += kvRow("MSISDN / IMSI", '<span class="dim" title="not visible at ESipa level">&ndash;</span>');
+  identity += kvRow("IPA version", (info.ipaVersion ? escapeHtml(info.ipaVersion) : dash) + mark("card.ipaVersion"));
+  identity += kvRow("IPA mode", (info.ipaMode ? escapeHtml(info.ipaMode) : dash) + mark("card.ipaMode"));
+  identity += kvRow("SAS accreditation", (info.sasAccreditationNumber ? escapeHtml(info.sasAccreditationNumber) : dash) + mark("card.sasAccreditationNumber"));
+  identity += kvRow("Default SM-DP+ address", (info.defaultSmdpAddress ? '<span class="mono">' + escapeHtml(info.defaultSmdpAddress) + "</span>" : dash) + mark("card.defaultSmdpAddress"));
+  identity += kvRow("Order routed to", escapeHtml(device.eimId || eimId));
+  identity += "</table>";
 
   /* ---- Card status ---- */
   let status = '<table class="kv">';
-  status += kvRow("Connection Indicator", connBadge(device.secondsSinceLastSeen));
-  status += kvRow("Last Event", device.lastEvent ? escapeHtml(device.lastEvent) : dash);
-  status += kvRow("Last registered PLMN", device.plmn
-      ? "MCC " + escapeHtml(device.plmn.mcc) + " / MNC " + escapeHtml(device.plmn.mnc)
-      : dash);
-  status += kvRow("Date of First Connection", fmtDate(device.firstSeen));
-  status += kvRow("Date of Last Connection", fmtDate(device.lastSeen));
-  status += kvRow("Time since last Connection", fmtAgo(device.secondsSinceLastSeen));
-  status += kvRow("eUICC Type", escapeHtml(device.euiccType || "GSMA_SGP_32"));
-  status += kvRow("SAS Accreditation",
-      info.sasAccreditationNumber ? escapeHtml(info.sasAccreditationNumber) : dash);
+  status += kvRow("Connection indicator", connPill(device.secondsSinceLastSeen));
+  status += kvRow("Last event", device.lastEvent ? escapeHtml(device.lastEvent) : dash);
+  status += kvRow("Last registered PLMN", (device.plmn
+      ? "MCC " + escapeHtml(device.plmn.mcc) + " / MNC " + escapeHtml(device.plmn.mnc) : dash) + mark("device.rplmn"));
+  status += kvRow("First connection", fmtDate(device.firstSeen), "m");
+  status += kvRow("Last connection", fmtDate(device.lastSeen), "m");
+  status += kvRow("Time since last connection", fmtAgo(device.secondsSinceLastSeen));
+  status += kvRow("eUICC type", escapeHtml(device.euiccType || "GSMA_SGP_32"));
+  status += kvRow("Supported protocol(s)", ((info.supportedProtocols || []).length
+      ? escapeHtml(info.supportedProtocols.join(", ")) : dash) + mark("card.supportedProtocols"));
   status += "</table>";
 
-  /* ---- Installed Profiles ---- */
-  const profiles = device.profiles || [];
-  let profileRows = "";
-  for (const profile of profiles) {
-    const state = (profile.profileState || "").toString();
-    profileRows += "<tr>" +
-        '<td class="mono">' + escapeHtml(profile.iccid || "-") + "</td>" +
-        "<td>" + escapeHtml(profile.serviceProviderName || "-") + "</td>" +
-        "<td>" + escapeHtml(profile.profileName || "-") + "</td>" +
-        "<td>" + escapeHtml((profile.profileClass || "-").toString().toUpperCase()) + "</td>" +
-        "<td>" + (state === "enabled" ? '<span class="badge enabled">Enabled</span>'
-                                      : '<span class="badge disabled">' +
-                                        escapeHtml(state ? state.charAt(0).toUpperCase() + state.slice(1) : "-") +
-                                        "</span>") + "</td></tr>";
-  }
-  const profilesHtml = profiles.length
-      ? '<table class="list"><tr><th>ICCID</th><th>Service Provider</th><th>Profile Name</th>' +
-        "<th>Profile Class</th><th>Status</th></tr>" + profileRows + "</table>"
-      : '<div class="empty">no profile information yet &mdash; collected by the card initialization ' +
-        "(listProfileInfo)</div>";
-
-  /* ---- Applet Configuration ---- */
+  /* ---- Memory & capabilities ---- */
   const featureNames = ["directRspServerCommunication", "indirectRspServerCommunication",
                         "eimDownloadDataHandling", "eimCtxParams1Generation",
                         "eimProfileMetadataVerification", "minimizeEsipaBytes"];
@@ -716,43 +1638,105 @@ async function renderDevicePage(eid, silent) {
                          "ipaInjectCoaps", "ipaProprietary"];
   const features = info.ipaFeatures || [];
   const protocols = info.supportedProtocols || [];
-  let ipaGrid = '<div class="checkgrid">';
+  let memory = '<table class="kv">';
+  memory += kvRow("Free non-volatile memory", (info.freeNonVolatileMemory !== undefined ? fmtNum(info.freeNonVolatileMemory) + " B" : dash) + mark("card.freeNonVolatileMemory"));
+  memory += kvRow("Free volatile memory", (info.freeVolatileMemory !== undefined ? fmtNum(info.freeVolatileMemory) + " B" : dash) + mark("card.freeVolatileMemory"));
+  memory += kvRow("Installed applications", (info.installedApplications !== undefined ? info.installedApplications : dash) + mark("card.installedApplications"));
+  memory += "</table>";
+  let ipaGrid = '<div class="subcard"><h4>IPA capabilities' + mark("card.ipaFeatures") + mark("card.supportedProtocols") + '</h4><div class="checkgrid">';
   for (const name of featureNames) ipaGrid += tickItem(name, features.includes(name));
   for (const name of protocolNames) ipaGrid += tickItem(name, protocols.includes(name));
-  ipaGrid += "</div>";
+  ipaGrid += "</div></div>";
 
+  /* ---- eIM association ---- */
   let eimGrid = '<div class="checkgrid">';
-  eimGrid += valueItem("Counter Value (replay protection)",
-      euicc.counterValue !== undefined ? euicc.counterValue : "-");
-  eimGrid += valueItem("Association Token",
-      euicc.associationToken !== undefined ? euicc.associationToken : "-");
+  eimGrid += valueItem("Counter value (replay protection)", euicc.counterValue !== undefined ? euicc.counterValue : "-");
+  eimGrid += valueItem("Association token", euicc.associationToken !== undefined ? euicc.associationToken : "-");
   eimGrid += tickItem("Consumer eUICC (IoT emulation)", !!euicc.consumerEuicc);
   eimGrid += tickItem("eUICC signing key learned", !!euicc.signPubKeySet);
-  eimGrid += valueItem("Signature algorithm", escapeHtml(euicc.signAlgo || "-"));
-  eimGrid += valueItem("Installed applications",
-      info.installedApplications !== undefined ? info.installedApplications : "-");
+  eimGrid += valueItem("Signature algorithm", escapeHtml(euicc.signAlgo || "-") + mark("euicc.signAlgo") + mark("euicc.signPubKey"));
+  eimGrid += valueItem("Association token (card)", (info.associationToken !== undefined ? info.associationToken : "-") + mark("card.associationToken"));
   eimGrid += "</div>";
 
-  document.getElementById("main").innerHTML = crumbs + head +
+  /* ---- Last audit ---- */
+  let auditCard;
+  const auditHead = '<div class="card-head"><h3>' + icon("compare") + "Audit</h3>";
+  if (running) {
+    auditCard = '<div class="card">' + auditHead + pill(icon("radio", "xs") + "running", "blue") +
+        '<span class="hint">the card re-reads its data with its next polls; the report appears here the moment the last step completes</span>' +
+        '<span class="spacer"></span><a class="btn sm" href="#/orders/' + eid + '">' + icon("orders", "sm") + "order</a></div>" +
+        '<div class="card-body"><div id="audit-running">' +
+        auditReportView(running.auditReport || { startedAt: running.timestamp, status: "pending", discrepancies: 0, checked: 0, steps: [] },
+                        { key: "running", eid: eid, resourceId: running.resourceId }) + "</div>" +
+        (lastAudit ? '<details class="fold" style="margin:10px -16px -14px"><summary>' + icon("chevron", "sm chev") +
+            "previous audit &middot; " + auditStatus(lastAudit.report).text + " &middot; " + fmtDate(lastAudit.report.finishedAt) +
+            '</summary><div style="padding:4px 16px 14px" id="audit-last">' +
+            auditReportView(lastAudit.report, { key: "last", eid: eid, resourceId: lastAudit.resourceId }) + "</div></details>" : "") +
+        "</div></div>";
+  } else if (lastAudit) {
+    auditCard = '<div class="card">' + auditHead +
+        '<span class="hint">the last audit compared the record with what the card reported; changed values are marked on this page</span>' +
+        '<span class="spacer"></span>' +
+        '<button class="btn sm accent" onclick="startAudit(\'' + eid + '\')">' + icon("audit", "sm") + "Audit again</button>" +
+        '<a class="btn sm" href="#/orders/' + eid + '">' + icon("orders", "sm") + "order</a></div>" +
+        '<div class="card-body"><div id="audit-last">' +
+        auditReportView(lastAudit.report, { key: "last", eid: eid, resourceId: lastAudit.resourceId }) + "</div></div></div>";
+  } else {
+    auditCard = '<div class="card">' + auditHead + '<span class="spacer"></span>' +
+        '<button class="btn sm accent" onclick="startAudit(\'' + eid + '\')">' + icon("audit", "sm") + "Audit device</button></div>" +
+        '<div class="card-body"><div class="hint" style="padding-bottom:4px">This device was never audited. An audit re-runs the card ' +
+        "initialization (eUICC data request + listProfileInfo) and reports every field whose value differs from what the eIM has on " +
+        "record: firmware and memory figures, IMEI, IPA capabilities, the learned signing key and each installed profile.</div></div></div>";
+  }
+
+  /* ---- Installed profiles ---- */
+  let profileRows = "";
+  for (const profile of profiles) {
+    const state = (profile.profileState || "").toString();
+    const key = "profile[" + (profile.iccid || "") + "]";
+    const flags = [];
+    if (profile.fallbackAttribute) flags.push(kb("fallback", "orange"));
+    if (profile.ecallIndication) flags.push(kb("eCall", "pink"));
+    profileRows += "<tr>" +
+        '<td class="m">' + escapeHtml(profile.iccid || "-") + mark(key) + "</td>" +
+        "<td>" + escapeHtml(profile.serviceProviderName || "-") + mark(key + ".serviceProviderName") + "</td>" +
+        "<td>" + escapeHtml(profile.profileName || "-") + mark(key + ".profileName") + "</td>" +
+        "<td>" + kb((profile.profileClass || "-").toString(), profile.profileClass === "operational" ? "blue" : "neutral") + mark(key + ".profileClass") + "</td>" +
+        "<td>" + (state === "enabled" ? pill("enabled", "ok") : pill(state ? state : "-", "neutral")) + mark(key + ".profileState") + "</td>" +
+        "<td>" + (flags.join(" ") || dash) + mark(key + ".fallbackAttribute") + mark(key + ".ecallIndication") + "</td></tr>";
+  }
+  // profiles that disappeared since the last audit
+  for (const [field, entry] of Object.entries(changes)) {
+    const m = field.match(/^profile\[([^\]]*)\]$/);
+    if (m && entry.kind === "removed")
+      profileRows += '<tr style="opacity:.6"><td class="m">' + escapeHtml(m[1]) + '<span class="marks">' + pill("removed", "ko", entry.before, "xs") +
+                     '</span></td><td colspan="5" class="hint">' + escapeHtml(entry.before || "") + " &mdash; no longer reported by the card</td></tr>";
+  }
+  const profilesHtml = profileRows
+      ? '<div class="tblwrap"><table class="tbl"><thead><tr><th>ICCID</th><th>Service provider</th><th>Profile name</th>' +
+        "<th>Class</th><th>State</th><th>Flags</th></tr></thead><tbody>" + profileRows + "</tbody></table></div>"
+      : emptyState("card", "No profile information yet", "collected by the card initialization (listProfileInfo)");
+
+  document.getElementById("main").innerHTML = crumbs + head + stats +
       '<div class="grid2">' +
-      '<div class="panel"><h3>Overall information</h3><div class="body">' + overall + "</div></div>" +
-      '<div class="panel"><h3>Card status</h3><div class="body">' + status + "</div></div>" +
+      '<div class="card"><div class="card-head"><h3>' + icon("smartphone") + "Card identity</h3></div><div class=\"card-body\">" + identity + "</div></div>" +
+      '<div class="card"><div class="card-head"><h3>' + icon("activity") + "Card status</h3></div><div class=\"card-body\">" + status + "</div></div>" +
+      '<div class="card"><div class="card-head"><h3>' + icon("memory") + "Memory &amp; capabilities</h3></div><div class=\"card-body\">" + memory + ipaGrid + "</div></div>" +
+      '<div class="card"><div class="card-head"><h3>' + icon("key") + "eIM association &amp; resilience</h3></div><div class=\"card-body\">" + eimGrid + "</div></div>" +
       "</div>" +
-      '<div class="panel"><h3>Installed Profiles</h3><div class="body" style="padding-top:4px">' +
-      profilesHtml + "</div></div>" +
-      '<div class="panel"><h3>Applet Configuration</h3><div class="body">' +
-      '<div class="subcard"><h4>IPA Capabilities</h4>' + ipaGrid + "</div>" +
-      '<div class="subcard"><h4>eIM Association &amp; Resilience</h4>' + eimGrid + "</div>" +
-      "</div></div>";
+      auditCard +
+      '<div class="card"><div class="card-head"><h3>' + icon("card") + "Installed profiles</h3><span class=\"count\">" + profiles.length + "</span>" +
+      (lastAudit ? '<span class="hint">markers show what the last audit found</span>' : "") + "</div>" +
+      '<div class="card-body flush">' + profilesHtml + "</div></div>";
 }
 
 /* ================================================================== *
  * order creation page
  * ================================================================== */
 
-// Catalogue of order types. "facility" selects the REST facility, "batch"
-// tells whether several operations of the same facility can be combined
-// into one order (one eUICC package).
+// Catalogue of order types. "facility" selects the operator facility,
+// "batch" tells whether several operations of the same facility can be
+// combined into one order (one eUICC package).
 const ORDER_TYPES = {
   downloadProfile: { label: "Download Profile", group: "PSMO", facility: "download", batch: false },
   enableProfile: { label: "Enable Profile", group: "PSMO", facility: "psmo", batch: true },
@@ -768,6 +1752,7 @@ const ORDER_TYPES = {
   readApplet: { label: "Read Applet Parameters", group: "Applet management", facility: "euicc", batch: true },
   updateApplet: { label: "Update Applet Parameters", group: "Applet management", facility: "euicc", batch: true },
   updateAppletV3: { label: "Update Applet V3 Configuration", group: "Applet management", facility: "ipaconfig", batch: true },
+  auditDevice: { label: "Audit Device", group: "Audit", facility: "audit", batch: false },
 };
 
 let createEid = null;      // EID the order is created for (from the route)
@@ -775,7 +1760,7 @@ let orderQueue = [];       // batched operations: {typeKey, summary, op}
 let formDirty = false;
 
 function renderCreatePage(eid) {
-  createEid = eid;
+  createEid = eid ? eid.toUpperCase() : null;
   orderQueue = [];
   formDirty = false;
 
@@ -789,28 +1774,35 @@ function renderCreatePage(eid) {
         entries.map(([key, label]) => '<option value="' + key + '">' + label + "</option>").join("") +
         "</optgroup>";
   }
+  const preselect = (location.hash.match(/[?&]type=([a-zA-Z0-9]+)/) || [])[1];
 
-  const crumbs = '<div class="crumbs">&#127968; <a href="#/">Devices</a> &nbsp;&#8250;&nbsp; ' +
-      (eid ? '<a href="#/device/' + eid + '">EID: ' + eid + "</a> &nbsp;&#8250;&nbsp; " : "") +
+  const crumbs = '<div class="crumbs"><a href="#/">Devices</a><span class="sep">&rsaquo;</span>' +
+      (createEid ? '<a href="#/device/' + createEid + '" class="mono">' + createEid + '</a><span class="sep">&rsaquo;</span>' : "") +
       "Create order</div>";
   document.getElementById("main").innerHTML = crumbs +
-      '<div class="pagehead"><h2>Create order' + (eid ? " &mdash; " + eid : "") + "</h2></div>" +
-      '<div class="panel"><div class="body" style="max-width:960px">' +
-      (eid ? "" :
+      '<div class="pagehead"><h2>' + icon("plus") + "Create order</h2>" +
+      (createEid ? '<span class="eid">' + createEid + "</span>" : "") + "</div>" +
+      '<div class="card"><div class="card-body" style="max-width:980px;padding-top:4px">' +
+      (createEid ? "" :
           '<div class="formrow"><div class="flabel">EID <span class="req">*</span></div>' +
           '<div><input type="text" id="createEidInput" class="mono" maxlength="32" ' +
           'placeholder="32 hex digits"></div></div>') +
-      '<div class="formrow"><div class="flabel">Order Type <span class="req">*</span></div>' +
+      '<div class="formrow"><div class="flabel">Order type <span class="req">*</span></div>' +
       '<div><select id="orderTypeSelect" onchange="onOrderTypeChange()">' + options + "</select></div></div>" +
       '<div id="typeFields"></div>' +
       '<div id="queueBox"></div>' +
       '<div id="createMsg"></div>' +
+      '<div class="preview"><div class="ph">' + icon("braces", "xs") + 'Payload preview (SGP.32 v1.2 DER, exactly what createOrder submits)' +
+      '<span class="spacer"></span><span id="previewSize"></span></div><div class="pb" id="previewBody"></div></div>' +
       '<div class="formfoot">' +
-      '<button id="addOrderBtn" onclick="addOrderToQueue()">&#10753; Add Order</button>' +
+      '<button class="btn" id="addOrderBtn" onclick="addOrderToQueue()">' + icon("plus") + "Add operation</button>" +
       '<span class="spacer"></span>' +
-      '<button onclick="cancelCreate()">Cancel</button>' +
-      '<button class="primary" id="createOrderBtn" onclick="createOrder()">Create Order</button>' +
+      '<button class="btn" onclick="cancelCreate()">Cancel</button>' +
+      '<button class="btn primary" id="createOrderBtn" onclick="createOrder()">' + icon("check") + "Create order</button>" +
       "</div></div></div>";
+  if (preselect && ORDER_TYPES[preselect]) document.getElementById("orderTypeSelect").value = preselect;
+  const eidInput = document.getElementById("createEidInput");
+  if (eidInput) eidInput.addEventListener("input", renderPreview);
   onOrderTypeChange();
 }
 
@@ -822,13 +1814,14 @@ function onOrderTypeChange() {
   document.getElementById("typeFields").innerHTML = renderTypeFields(currentType());
   formDirty = false;
   const container = document.getElementById("typeFields");
-  container.addEventListener("input", () => { formDirty = true; });
-  container.addEventListener("change", () => { formDirty = true; });
+  container.addEventListener("input", () => { formDirty = true; renderPreview(); });
+  container.addEventListener("change", () => { formDirty = true; renderPreview(); });
   const pollToggle = document.getElementById("apV3Poll");
   const fbToggle = document.getElementById("apV3Fb");
   if (pollToggle) pollToggle.addEventListener("change", apV3Toggle);
   if (fbToggle) fbToggle.addEventListener("change", apV3Toggle);
   updateFootButtons();
+  renderPreview();
 }
 
 function formrow(label, control, required) {
@@ -882,9 +1875,9 @@ function dropzone(id) {
   return '<div class="dropzone" ondragover="dzOver(event)" ondragleave="dzLeave(event)" ' +
       'ondrop="dzDrop(event, \'' + id + '\')" ' +
       'onclick="document.getElementById(\'' + id + 'Input\').click()">' +
-      '<div class="dz-icon">&#128462;&#8613;</div>' +
-      '<div id="' + id + 'Label">Drag your files here or <a>choose file</a></div>' +
-      '<span class="hint">(max 1MB)</span>' +
+      '<div class="dz-icon">' + icon("upload") + "</div>" +
+      '<div id="' + id + 'Label">Drag your file here or <a>choose file</a></div>' +
+      '<span class="hint">PEM or DER, max 1MB</span>' +
       '<input type="file" id="' + id + 'Input" style="display:none" ' +
       'onchange="dzPick(event, \'' + id + '\')"></div>';
 }
@@ -917,6 +1910,7 @@ function dzRead(id, file) {
         "</span> &mdash; <a>choose another file</a>";
     formDirty = true;
     showCreateMsg("", "");
+    renderPreview();
   };
   reader.readAsArrayBuffer(file);
 }
@@ -924,15 +1918,15 @@ function dzRead(id, file) {
 function renderTypeFields(typeKey) {
   switch (typeKey) {
   case "downloadProfile":
-    return formrow("Download Using", '<select id="dlUsing" onchange="onDlUsingChange()">' +
+    return formrow("Download using", '<select id="dlUsing" onchange="onDlUsingChange()">' +
                "<option value=\"matchingId\">Matching ID</option>" +
                "<option value=\"activationCode\">Activation Code</option></select>", true) +
            '<div id="dlFields">' + renderDownloadFields("matchingId") + "</div>" +
            '<div class="switchrow"><label class="switch"><input type="checkbox" id="dlAdvanced" ' +
            'onchange="document.getElementById(\'dlAdvancedBox\').style.display=this.checked?\'\':\'none\'">' +
-           '<span class="slider"></span></label>Advanced Configuration</div>' +
+           '<span class="slider"></span></label>Advanced configuration</div>' +
            '<div id="dlAdvancedBox" style="display:none">' +
-           formrow("Download Mode Hint",
+           formrow("Download mode hint",
                '<div class="radio-group">' +
                radio("dlMode", "direct", "Direct", "Contact SMDP+ directly", true) +
                radio("dlMode", "indirect", "Indirect", "Contact SMDP+ via eIM") +
@@ -946,19 +1940,19 @@ function renderTypeFields(typeKey) {
   case "deleteProfile":
     return formrow("ICCID", '<input type="text" id="fIccid" class="mono" placeholder="ICCID (hex)">', true);
   case "getEuiccData":
-    return formrow("Data List", '<div class="formchecks">' +
+    return formrow("Data list", '<div class="formchecks">' +
                EDR_DATA_LIST.map(([tagHex, label]) => checkitem("edrTag", tagHex, label)).join("") +
                "</div>", true) +
            formrow("EUICC CiPKId", '<input type="text" id="fCiPKId" class="mono" ' +
                'placeholder="CI Public Key Identifier">');
   case "listProfileInfo":
-    return formrow("Default Queried Data", '<div class="formchecks">' +
+    return formrow("Default queried data", '<div class="formchecks">' +
                PROFILE_DATA_LIST.map(([tagHex, label]) => checkitem("profileTag", tagHex, label, true)).join("") +
                "</div>") +
-           formrow("Search Criteria", '<select id="fCriteria"><option value="">(none)</option>' +
+           formrow("Search criteria", '<select id="fCriteria"><option value="">(none)</option>' +
                '<option value="iccid">ICCID</option><option value="isdpAid">ISD-P AID</option>' +
                "</select>") +
-           formrow("Criteria Value", '<input type="text" id="fCriteriaValue" class="mono" placeholder="hex value">');
+           formrow("Criteria value", '<input type="text" id="fCriteriaValue" class="mono" placeholder="hex value">');
   case "updateFallback":
     return formrow("Operation", '<div class="radio-group">' +
                radio("fbOp", "set", "Set fallback attribute", "mark a profile as fallback profile", true, false,
@@ -971,36 +1965,36 @@ function renderTypeFields(typeKey) {
            "</div>";
   case "registerEim":
   case "updateEim":
-    return formrow("", '<select id="fEimIdType"><option value="oid">OID</option>' +
+    return formrow("eIM ID type", '<select id="fEimIdType"><option value="oid">OID</option>' +
                '<option value="fqdn">FQDN</option><option value="proprietary">Proprietary</option>' +
                "</select>") +
-           formrow("", '<div class="fieldgrid2">' +
-               '<div><label for="fEimFqdn">eIM FQDN <span style="color:var(--err)">*</span></label>' +
+           formrow("Identity", '<div class="fieldgrid2">' +
+               '<div><label for="fEimFqdn">eIM FQDN <span style="color:var(--red)">*</span></label>' +
                '<input type="text" id="fEimFqdn" placeholder="eIM FQDN"></div>' +
-               '<div><label for="fEimIdVal">eIM ID <span style="color:var(--err)">*</span></label>' +
+               '<div><label for="fEimIdVal">eIM ID <span style="color:var(--red)">*</span></label>' +
                '<input type="text" id="fEimIdVal" placeholder="eIM ID"></div></div>') +
-           formrow("Security Options", '<div class="fieldgrid2">' +
-               '<div><label for="fCounter">Counter Value</label>' +
+           formrow("Security options", '<div class="fieldgrid2">' +
+               '<div><label for="fCounter">Counter value</label>' +
                '<input type="number" id="fCounter" value="0" min="0"></div>' +
-               '<div style="padding-bottom:7px">' + checkitem("", "", "Association Token", false, "fAssocToken") + "</div>" +
+               '<div style="padding-bottom:7px">' + checkitem("", "", "Association token", false, "fAssocToken") + "</div>" +
                '<div><label for="fEuiccCiPKId">EUICC CI PKId</label>' +
                '<input type="text" id="fEuiccCiPKId" class="mono" placeholder="EUICC CI PKId"></div>' +
-               '<div style="padding-bottom:7px">' + checkitem("", "", "Indirect Profile Download", false, "fIndirect") + "</div>" +
+               '<div style="padding-bottom:7px">' + checkitem("", "", "Indirect profile download", false, "fIndirect") + "</div>" +
                "</div>") +
-           formrow("eIM Public Key", dropzone("fPubKey")) +
-           formrow("TLS Certificate", dropzone("fTlsCert")) +
-           formrow("eIM Supported Protocols", '<div class="formchecks">' +
+           formrow("eIM public key", dropzone("fPubKey")) +
+           formrow("TLS certificate", dropzone("fTlsCert")) +
+           formrow("eIM supported protocols", '<div class="formchecks">' +
                checkitem("eimProto", "eimInjectCoaps", "EIM_INJECT_COAPS") +
                checkitem("eimProto", "eimRetrieveCoaps", "EIM_RETRIEVE_COAPS") +
                checkitem("eimProto", "eimRetrieveHttps", "EIM_RETRIEVE_HTTPS") +
                checkitem("eimProto", "eimInjectHttps", "EIM_INJECT_HTTPS") +
                checkitem("eimProto", "eimProprietary", "EIM_PROPRIETARY") +
                "</div>", true) +
-           formrow("", '<span class="hint">alternatively paste a complete hex DER ' +
+           formrow("Raw configuration", '<span class="hint">alternatively paste a complete hex DER ' +
                'EimConfigurationData below (overrides the fields above)</span>' +
-               '<input type="text" id="fEimCfg" class="mono" ' +
+               '<input type="text" id="fEimCfg" class="mono" style="margin-top:6px" ' +
                'placeholder="hex DER encoded EimConfigurationData (optional)">' +
-               '<button class="small" style="margin-top:6px" onclick="useOwnEimConfig(\'fEimCfg\')">' +
+               '<button class="btn sm" style="margin-top:8px" onclick="useOwnEimConfig(\'fEimCfg\')">' +
                "use this eIM&#39;s configuration</button>");
   case "deleteEim":
     return formrow("eimId", '<input type="text" id="fEimId" placeholder="eimId to delete">', true);
@@ -1008,56 +2002,67 @@ function renderTypeFields(typeKey) {
   case "readApplet":
     return formrow("", '<span class="hint">no parameters required</span>');
   case "updateApplet":
-    return formrow("Counter Value", '<input type="number" id="apCounter" placeholder="(unchanged)">') +
-           formrow("Association Token", '<input type="number" id="apToken" placeholder="(unchanged)">') +
+    return formrow("Counter value", '<input type="number" id="apCounter" placeholder="(unchanged)">') +
+           formrow("Association token", '<input type="number" id="apToken" placeholder="(unchanged)">') +
            formrow("Consumer eUICC", '<select id="apConsumer"><option value="">(unchanged)</option>' +
                '<option value="true">true (IoT emulation)</option><option value="false">false (IoT eUICC)</option></select>') +
-           formrow("Signature Algorithm", '<select id="apAlgo"><option value="">(unchanged)</option>' +
+           formrow("Signature algorithm", '<select id="apAlgo"><option value="">(unchanged)</option>' +
                "<option>prime256v1</option><option>brainpoolP256r1</option></select>") +
-           formrow("Signature Public Key", '<input type="text" id="apPubKey" class="mono" ' +
+           formrow("Signature public key", '<input type="text" id="apPubKey" class="mono" ' +
                'placeholder="(unchanged) uncompressed EC point, hex">');
   case "updateAppletV3":
-    return formrow("", '<div class="formchecks cols2" style="max-width:420px">' +
-               checkitem("", "", "Polling Parameters", true, "apV3Poll") +
-               checkitem("", "", "Fallback Settings", true, "apV3Fb") + "</div>") +
+    return formrow("Sections", '<div class="formchecks cols2" style="max-width:420px">' +
+               checkitem("", "", "Polling parameters", true, "apV3Poll") +
+               checkitem("", "", "Fallback settings", true, "apV3Fb") + "</div>") +
            '<div id="apV3PollBox">' +
-           formrow("Polling Parameters", '<div class="formchecks cols2">' +
-               checkitem("", "", "Polling at MCC Change", false, "apPollMcc") +
-               checkitem("", "", "Polling at MNC Change", false, "apPollMnc") +
-               checkitem("", "", "Polling at Power On", false, "apPollPwr") +
-               checkitem("", "", "Polling at IMEI Change", false, "apPollImei") +
-               checkitem("", "", "Regular Polling Enabled", false, "apPollReg") + "</div>") +
+           formrow("Polling parameters", '<div class="formchecks cols2">' +
+               checkitem("", "", "Polling at MCC change", false, "apPollMcc") +
+               checkitem("", "", "Polling at MNC change", false, "apPollMnc") +
+               checkitem("", "", "Polling at power on", false, "apPollPwr") +
+               checkitem("", "", "Polling at IMEI change", false, "apPollImei") +
+               checkitem("", "", "Regular polling enabled", false, "apPollReg") + "</div>") +
            formrow("", '<div class="fieldgrid2">' +
-               '<div><label for="apPwrOnCount">Polling Every Number of Power On</label>' +
-               '<input type="number" id="apPwrOnCount" min="0" placeholder="Enter Value"></div>' +
-               '<div><label for="apRetryMax">Maximum Polling Retry Number</label>' +
-               '<input type="number" id="apRetryMax" min="0" placeholder="Enter Value"></div>' +
-               '<div><label for="apPollPeriod">Polling Period (in hours)</label>' +
-               '<input type="number" id="apPollPeriod" min="0" placeholder="Enter Value"></div>' +
-               '<div><label for="apStatusCount">Polling Status Count</label>' +
-               '<input type="number" id="apStatusCount" min="0" placeholder="Enter Value"></div>' +
+               '<div><label for="apPwrOnCount">Polling every number of power on</label>' +
+               '<input type="number" id="apPwrOnCount" min="0" placeholder="Enter value"></div>' +
+               '<div><label for="apRetryMax">Maximum polling retry number</label>' +
+               '<input type="number" id="apRetryMax" min="0" placeholder="Enter value"></div>' +
+               '<div><label for="apPollPeriod">Polling period (in hours)</label>' +
+               '<input type="number" id="apPollPeriod" min="0" placeholder="Enter value"></div>' +
+               '<div><label for="apStatusCount">Polling status count</label>' +
+               '<input type="number" id="apStatusCount" min="0" placeholder="Enter value"></div>' +
                "</div>") +
-           formrow("Polling Local Interface", '<div class="radio-group">' +
+           formrow("Polling local interface", '<div class="radio-group">' +
                radio("apPli", "disabled", "Disabled", "", true) +
                radio("apPli", "stk", "STK Menu") +
                radio("apPli", "apdu", "APDU") +
                radio("apPli", "both", "APDU and STK Menu") + "</div>") +
            "</div>" +
            '<div id="apV3FbBox">' +
-           formrow("Fallback Settings", '<div class="formchecks cols2">' +
-               checkitem("", "", "Trigger Fallback When eIM Unreachable", false, "apFbTrig") +
-               checkitem("", "", "Trigger Rollback When eIM Unreachable", false, "apRbTrig") + "</div>") +
-           formrow("", '<div><label for="apNormalCount">Normal Service Status Count</label>' +
-               '<input type="number" id="apNormalCount" min="0" placeholder="Enter Value"></div>' +
+           formrow("Fallback settings", '<div class="formchecks cols2">' +
+               checkitem("", "", "Trigger fallback when eIM unreachable", false, "apFbTrig") +
+               checkitem("", "", "Trigger rollback when eIM unreachable", false, "apRbTrig") + "</div>") +
+           formrow("", '<div><label for="apNormalCount">Normal service status count</label>' +
+               '<input type="number" id="apNormalCount" min="0" placeholder="Enter value"></div>' +
                '<div class="fieldgrid2" style="margin-top:8px">' +
-               '<div><label for="apFbCount">Limited Service Status Fallback Count</label>' +
-               '<input type="number" id="apFbCount" min="0" placeholder="Enter Value"></div>' +
-               '<div><label for="apRbCount">Limited Service Status Rollback Count</label>' +
-               '<input type="number" id="apRbCount" min="0" placeholder="Enter Value"></div></div>') +
-           formrow("Fallback Mechanism Type", '<div class="radio-group">' +
-               radio("apFbMech", "fallbackAttribute", "Fallback Attribute", "", true) +
-               radio("apFbMech", "roundRobin", "Round Robin") + "</div>") +
+               '<div><label for="apFbCount">Limited service status fallback count</label>' +
+               '<input type="number" id="apFbCount" min="0" placeholder="Enter value"></div>' +
+               '<div><label for="apRbCount">Limited service status rollback count</label>' +
+               '<input type="number" id="apRbCount" min="0" placeholder="Enter value"></div></div>') +
+           formrow("Fallback mechanism type", '<div class="radio-group">' +
+               radio("apFbMech", "fallbackAttribute", "Fallback attribute", "", true) +
+               radio("apFbMech", "roundRobin", "Round robin") + "</div>") +
            "</div>";
+  case "auditDevice":
+    return formrow("Scope", '<div class="formchecks cols2" style="max-width:520px">' +
+               checkitem("", "", "Card data (eUICC data request)", true, "auCard") +
+               checkitem("", "", "Installed profiles (listProfileInfo)", true, "auProfiles") + "</div>" +
+               '<span class="hint">The eIM snapshots what it has on record for the device, re-runs the selected ' +
+               "card-initialization collections with the card&#39;s next polls and reports every field that " +
+               "differs: firmware, memory figures, IMEI/TAC, IPA capabilities, the learned signing key, the " +
+               "registered PLMN and each installed profile (state, name, class, flags; profiles added or removed).</span>") +
+           formrow("Result", '<span class="hint">The report is the outcome of the audit order (orders page) and is kept ' +
+               "on the device page, where changed values are marked. The audit order itself never travels to the card - " +
+               "its two steps do, as regular eDR / listProfileInfo orders.</span>");
   }
   return "";
 }
@@ -1075,16 +2080,18 @@ function renderDownloadFields(mode) {
   if (mode === "matchingId") {
     return formrow("Matching ID", '<input type="text" id="dlMatchingId" ' +
                'placeholder="Enter or paste matching ID">') +
-           formrow("SM-DP+ Address", '<input type="text" id="dlSmdp" ' +
-               'placeholder="Enter or paste SMDP+ address">', true);
+           formrow("SM-DP+ address", '<input type="text" id="dlSmdp" ' +
+               'placeholder="Enter or paste SMDP+ address" value="' +
+               escapeHtml((eimInfo && eimInfo.smdpDefaultAddress) || "") + '">', true);
   }
-  return formrow("Activation Code", '<input type="text" id="dlAc" class="mono" ' +
+  return formrow("Activation code", '<input type="text" id="dlAc" class="mono" ' +
              'placeholder="1$smdp.example.com$MATCHING-ID">', true);
 }
 function onDlUsingChange() {
   document.getElementById("dlFields").innerHTML =
       renderDownloadFields(document.getElementById("dlUsing").value);
   formDirty = true;
+  renderPreview();
 }
 
 async function useOwnEimConfig(fieldId) {
@@ -1092,6 +2099,7 @@ async function useOwnEimConfig(fieldId) {
   if (window.eimConfigurationData)
     document.getElementById(fieldId).value = window.eimConfigurationData;
   formDirty = true;
+  renderPreview();
 }
 
 function fieldValue(id) {
@@ -1269,8 +2277,60 @@ function collectCurrent() {
     return { summary: "Update Applet V3 Configuration",
              op: { writeDefaultProfileConfig: data } };
   }
+  case "auditDevice": {
+    const cardData = isChecked("auCard"), profiles = isChecked("auProfiles");
+    if (!cardData && !profiles) throw "select at least one audit scope";
+    return { summary: "Audit device", op: { audit: { cardData: cardData, profiles: profiles } } };
+  }
   }
   throw "unknown order type";
+}
+
+// The order object submitted for a list of collected entries (the same
+// composition rule for the preview and for the submission).
+function composeOrder(entries) {
+  const facility = ORDER_TYPES[entries[0].typeKey].facility;
+  let order;
+  if (facility === "download" || facility === "edr" || facility === "audit") {
+    order = entries[0].op; // { download: {...} } / { edr: {...} } / { audit: {...} }
+  } else if (facility === "euicc") {
+    // each entry contributes one or more parameter objects
+    const params = [];
+    for (const entry of entries)
+      Array.isArray(entry.op) ? params.push(...entry.op) : params.push(entry.op);
+    order = { euicc: params };
+  } else {
+    order = { [facility]: entries.map(entry => entry.op) };
+  }
+  return { facility: facility, order: order };
+}
+
+// Live DER preview of what createOrder would submit right now.
+function renderPreview() {
+  const body = document.getElementById("previewBody");
+  const size = document.getElementById("previewSize");
+  if (!body) return;
+  try {
+    let entries = orderQueue.slice();
+    if (entries.length === 0 || formDirty) {
+      const entry = collectCurrent();
+      entry.typeKey = currentType();
+      if (entries.length > 0 &&
+          ORDER_TYPES[entries[0].typeKey].facility !== ORDER_TYPES[entry.typeKey].facility)
+        throw "cannot mix " + ORDER_TYPES[entries[0].typeKey].facility + " and " +
+              ORDER_TYPES[entry.typeKey].facility + " operations in one order";
+      entries.push(entry);
+    }
+    const composed = composeOrder(entries);
+    const der = TLV.hex(TLV.encode(OP.buildPayload(composed.facility, composed.order)));
+    body.className = "pb";
+    body.innerHTML = escapeHtml(der.replace(/(.{2})/g, "$1 ").trim());
+    size.innerHTML = kb(composed.facility, FACILITY_TONE[composed.facility]) + " &middot; " + (der.length / 2) + " bytes " + copyBtn(der);
+  } catch (error) {
+    body.className = "pb err";
+    body.textContent = "incomplete: " + (error.message || error);
+    size.textContent = "";
+  }
 }
 
 function updateFootButtons() {
@@ -1289,7 +2349,7 @@ function renderQueue() {
   let chips = "";
   orderQueue.forEach((entry, index) => {
     chips += '<span class="qitem"><b>' + (index + 1) + "</b> " + escapeHtml(entry.summary) +
-             ' <span class="x" onclick="orderQueue.splice(' + index + ',1);updateFootButtons()">&#10006;</span></span>';
+             ' <span class="x" onclick="orderQueue.splice(' + index + ',1);updateFootButtons();renderPreview()">&#10006;</span></span>';
   });
   box.innerHTML = '<div class="formrow"><div class="flabel">Queued operations</div>' +
                   '<div class="queue">' + chips + "</div></div>";
@@ -1308,8 +2368,9 @@ function addOrderToQueue() {
     orderQueue.push(entry);
     formDirty = false;
     document.getElementById("typeFields").innerHTML = renderTypeFields(currentType());
-    showCreateMsg("ok", "✓ operation added — configure the next one or press Create Order");
+    showCreateMsg("ok", "✓ operation added — configure the next one or press Create order");
     updateFootButtons();
+    renderPreview();
   } catch (error) {
     showCreateMsg("err", "✗ " + error);
   }
@@ -1336,36 +2397,24 @@ async function createOrder() {
               ORDER_TYPES[entry.typeKey].facility + " operations in one order";
       entries.push(entry);
     }
-
-    const facility = ORDER_TYPES[entries[0].typeKey].facility;
-    let order;
-    if (facility === "download") {
-      order = entries[0].op; // { download: {...} }
-    } else if (facility === "edr") {
-      order = entries[0].op; // { edr: {...} }
-    } else if (facility === "euicc") {
-      // each entry contributes one or more parameter objects
-      const params = [];
-      for (const entry of entries)
-        Array.isArray(entry.op) ? params.push(...entry.op) : params.push(entry.op);
-      order = { euicc: params };
-    } else {
-      order = { [facility]: entries.map(entry => entry.op) };
-    }
-
-    const response = await apiFetch("/" + facility + "/create/", {
+    const composed = composeOrder(entries);
+    const response = await apiFetch("/" + composed.facility + "/create/", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ eidValue: eid.toUpperCase(), order: order }),
+      body: JSON.stringify({ eidValue: eid.toUpperCase(), order: composed.order }),
     });
     if (!response.ok && response.status !== 303) {
       let detail = "";
       try { detail = (await response.json()).message || ""; } catch (e) {}
       throw detail || ("server answered HTTP " + response.status);
     }
-    const match = response.url.match(/\/lookup\/([0-9a-f-]+)/);
+    const match = (response.url || "").match(/\/lookup\/([0-9a-f-]+)/);
     showCreateMsg("ok", "✓ order created (resourceId " + (match ? match[1] : "?") +
                         ") — pending until the eSIM fetches it");
+    notify("success", composed.facility === "audit" ? "Audit started" : "Order created",
+           kb(composed.facility, FACILITY_TONE[composed.facility]) + " " + escapeHtml(shortId(match ? match[1] : "")) +
+           " for " + '<a href="#/device/' + eid.toUpperCase() + '">' + escapeHtml(eid.toUpperCase().slice(0, 10)) +
+           "&hellip;</a> &middot; pending until the eSIM polls");
     orderQueue = [];
     setTimeout(() => { location.hash = "#/orders/" + eid.toUpperCase(); }, 600);
   } catch (error) {
@@ -1377,137 +2426,171 @@ async function createOrder() {
  * orders page (monitoring)
  * ================================================================== */
 let orderEidFilter = null;
-
-function autoRefreshEnabled() {
-  const box = document.getElementById("autoRefresh");
-  return box && box.checked;
-}
-
-function renderOrdersPage(eid) {
-  orderEidFilter = eid;
-  const crumbs = '<div class="crumbs">&#127968; <a href="#/">Devices</a> &nbsp;&#8250;&nbsp; ' +
-      (eid ? '<a href="#/device/' + eid + '">EID: ' + eid + "</a> &nbsp;&#8250;&nbsp; Orders" : "Orders") +
-      "</div>";
-  document.getElementById("main").innerHTML = crumbs +
-    '<div class="pagehead"><h2>Orders' + (eid ? " &mdash; " + eid : "") + "</h2>" +
-    '<span class="spacer"></span>' +
-    '<label class="check" style="margin:0"><input type="checkbox" id="autoRefresh" checked> auto refresh</label>' +
-    '<button onclick="refreshOrders()">&#8635; Refresh</button>' +
-    '<button class="primary" onclick="location.hash=\'#/create' + (eid ? "/" + eid : "") +
-    '\'">&#10753; Create order</button></div>' +
-    '<div class="panel"><div class="body" style="padding-top:12px">' +
-    '<div class="toolbar"><span class="hint">' +
-      '<span class="badge new">PENDING</span> waiting for eSIM &nbsp;' +
-      '<span class="badge work">IN&nbsp;PROGRESS</span> eSIM is executing &nbsp;' +
-      '<span class="badge done-ok">DONE</span> result received</span></div>' +
-    '<div id="orders"><div class="empty">loading&hellip;</div></div>' +
-    "</div></div>";
-  refreshOrders();
-}
-
-const FACILITIES = ["psmo", "eco", "download", "edr", "euicc", "ipaconfig"];
+let ordersTextFilter = "";
+let ordersCache = [];
+const FACILITIES = ["psmo", "eco", "download", "edr", "euicc", "ipaconfig", "audit"];
+const facilitiesShown = new Set(FACILITIES);
 const expanded = new Set();
 
-function statusBadge(order) {
-  if (order.status === "new") return '<span class="badge new">PENDING</span>';
-  if (order.status === "work") return '<span class="badge work">IN&nbsp;PROGRESS</span>';
+function renderOrdersPage(eid) {
+  orderEidFilter = eid ? eid.toUpperCase() : null;
+  const crumbs = '<div class="crumbs"><a href="#/">Devices</a><span class="sep">&rsaquo;</span>' +
+      (eid ? '<a href="#/device/' + orderEidFilter + '" class="mono">' + orderEidFilter + '</a><span class="sep">&rsaquo;</span>Orders' : "Orders") +
+      "</div>";
+  document.getElementById("main").innerHTML = crumbs +
+    '<div class="pagehead"><h2>' + icon("orders") + "Orders</h2>" + (eid ? '<span class="eid">' + orderEidFilter + "</span>" : "") +
+    '<span class="hint">' + pill("PENDING", "warn") + " waiting for the eSIM &nbsp;" + pill("IN PROGRESS", "blue") +
+    " eSIM is executing &nbsp;" + pill("DONE", "ok") + " result received</span>" +
+    '<div class="head-actions">' +
+    '<button class="btn" onclick="refreshOrders()">' + icon("refresh") + "Refresh</button>" +
+    '<button class="btn primary" onclick="location.hash=\'#/create' + (eid ? "/" + orderEidFilter : "") + '\'">' + icon("plus") + "Create order</button></div></div>" +
+    '<div class="toolbar"><div class="filter">' + icon("search") +
+    '<input type="text" id="ordersFilter" placeholder="Filter orders (resourceId, EID, facility, status, result)…" value="' +
+    escapeHtml(ordersTextFilter) + '" oninput="ordersTextFilter=this.value;renderOrderRows()"></div>' +
+    '<button class="tog" id="foldAllBtn" onclick="foldAll()">' + icon("unfold", "xs") + "Unfold all</button>" +
+    '<span class="chips" id="facilityChips"></span></div>' +
+    '<span class="hint" id="ordersHint"></span>' +
+    '<div id="orders" style="margin-top:8px"><div class="card">' + emptyState("orders", "loading…") + "</div></div>";
+  renderFacilityChips();
+  refreshOrders();
+}
+function renderFacilityChips() {
+  const box = document.getElementById("facilityChips");
+  if (!box) return;
+  box.innerHTML = FACILITIES.map(f => '<button class="tog' + (facilitiesShown.has(f) ? " on" : "") +
+      '" onclick="toggleFacility(\'' + f + '\')">' + f + "</button>").join("");
+}
+function toggleFacility(facility) {
+  if (facilitiesShown.has(facility)) facilitiesShown.delete(facility); else facilitiesShown.add(facility);
+  renderFacilityChips();
+  renderOrderRows();
+}
+function foldAll() {
+  const visible = visibleOrders().map(orderKey);
+  const anyOpen = visible.some(key => expanded.has(key));
+  if (anyOpen) visible.forEach(key => expanded.delete(key)); else visible.forEach(key => expanded.add(key));
+  renderOrderRows();
+}
+function orderKey(order) { return order.facility + "/" + order.resourceId; }
+function orderResultText(order) {
+  if (order.facility === "audit" && order.auditReport) return auditStatus(order.auditReport).text;
+  return order.resultClass || "";
+}
+function visibleOrders() {
+  return ordersCache.filter(order => facilitiesShown.has(order.facility) &&
+      matchesFilter(ordersTextFilter, order.resourceId, order.eidValue, order.facility, order.status,
+                    orderStatusText(order), orderResultText(order)));
+}
+function orderStatusText(order) {
+  return order.status === "new" ? "pending" : order.status === "work" ? "in progress" : order.status;
+}
+
+function statusPill(order) {
+  if (order.status === "new") return pill("PENDING", "warn");
+  if (order.status === "work") return pill("IN PROGRESS", "blue");
   if (order.status === "done") {
-    let failed;
-    if (order.resultClass !== undefined) {
-      failed = !(order.resultClass === "success" || order.resultClass === "partialSuccess");
-    } else { // demo mode: judge from the mock outcome
-      const outcome = JSON.stringify(order.outcome || []);
-      failed = /error|Error|stuckOrder|noshowOrder|abortedOrder|badOrder|Mismatch/.test(outcome) &&
-               !/"ok"/.test(outcome) && !/appletParameters/.test(outcome);
+    const rc = order.resultClass || "success";
+    if (rc === "success") return pill("DONE", "ok");
+    if (rc === "partialSuccess") return pill("DONE · partial", "warn");
+    return pill("DONE · " + escapeHtml(rc), "ko");
+  }
+  return kb(order.status);
+}
+function resultPill(order) {
+  if (order.status !== "done") return dash;
+  if (order.facility === "audit" && order.auditReport) return auditStatusPill(order.auditReport);
+  const rc = order.resultClass || "";
+  return pill(escapeHtml(rc || "done"), rc === "success" ? "ok" : rc === "partialSuccess" ? "warn" : "ko");
+}
+
+// The detail of an unfolded order: the audit report for an audit order,
+// the submitted DER + result DER with their ASN.1 trees otherwise.
+function renderOrderDetail(order) {
+  let body = '<div class="detail">';
+  if (order.facility === "audit") {
+    const report = order.auditReport ||
+        (order.demo && order.demo.auditReport) || null;
+    body += '<h3>Audit report</h3>';
+    body += report ? '<div id="audit-' + order.resourceId + '">' +
+        auditReportView(report, { key: order.resourceId, eid: order.eidValue, resourceId: order.resourceId }) + "</div>"
+        : '<div class="hint">no report yet</div>';
+    if (order.orderDer) {
+      body += '<details class="fold" style="margin:12px -16px 0 -40px"><summary>' + icon("chevron", "sm chev") +
+              "AuditRequest as submitted (DER)</summary><div style=\"padding:4px 16px 8px 40px\">" +
+              hexDump(order.orderDer, "AuditRequest") + treeTable(derTree(order.orderDer)) + "</div></details>";
     }
-    return '<span class="badge ' + (failed ? "done-err" : "done-ok") + '">DONE' +
-           (order.resultClass && order.resultClass !== "success"
-               ? " &middot; " + escapeHtml(order.resultClass) : "") + "</span>";
-  }
-  return '<span class="chip">' + order.status + "</span>";
-}
-
-function renderTree(node) {
-  if (node === null || node === undefined) return "";
-  let html = "<li>";
-  if (node.name !== undefined) {
-    html += '<span class="fname">' + escapeHtml(node.name) + "</span>";
-    if (node.type && node.type !== node.name)
-      html += ' <span class="ftype">' + escapeHtml(node.type) + "</span>";
-    if (node.tag) html += ' <span class="ftag">[' + escapeHtml(node.tag) + "]</span>";
-  }
-  if (node.value !== undefined && node.value !== null) {
-    const value = typeof node.value === "string" && node.value.length > 120
-        ? node.value.slice(0, 120) + "…(" + node.value.length / 2 + " bytes)"
-        : node.value;
-    html += ' = <span class="fval">' + escapeHtml(JSON.stringify(value)) + "</span>";
-  } else if (node.value === null) {
-    html += ' = <span class="fval">NULL</span>';
-  }
-  if (node.meaning !== undefined)
-    html += ' <span class="fmean">&mdash; ' + escapeHtml(node.meaning) + "</span>";
-  if (node.error !== undefined)
-    html += ' <span class="ferr">! ' + escapeHtml(node.error) + "</span>";
-  if (Array.isArray(node.children) && node.children.length > 0) {
-    html += "<ul>";
-    for (const child of node.children) html += renderTree(child);
-    html += "</ul>";
-  }
-  return html + "</li>";
-}
-
-function renderOrder(order) {
-  const key = order.facility + "/" + order.resourceId;
-  const open = expanded.has(key);
-  const outcome = order.outcome && order.outcome.length ? order.outcome : null;
-  const date = new Date(parseInt(order.timestamp, 10) * 1000);
-  let body = "";
-  if (open) {
+  } else {
     body += "<h3>Order (as submitted, SGP.32 v1.2 DER)</h3>";
     if (order.orderDer) {
-      body += '<pre class="hex">' + escapeHtml(order.orderDer) + "</pre>";
-      if (order.orderTree)
-        body += '<ul class="tree">' + renderTree(order.orderTree) + "</ul>";
-    } else if (order.resource && order.resource.order !== undefined) {
-      body += "<pre class=\"json\">" + // demo mode only
-              escapeHtml(JSON.stringify(order.resource.order, null, 2)) + "</pre>";
+      body += hexDump(order.orderDer, ORDER_PAYLOAD_NAMES[order.facility] || "payload") + treeTable(derTree(order.orderDer));
+    } else if (order.demo && order.demo.resource && order.demo.resource.order !== undefined) {
+      body += '<pre class="json">' + escapeHtml(JSON.stringify(order.demo.resource.order, null, 2)) + "</pre>"; // demo mode only
     } else {
-      body += '<pre class="hex">(order payload not recorded)</pre>';
+      body += '<div class="hint">(order payload not recorded)</div>';
     }
-    if (order.resultClass !== undefined)
-      body += "<h3>Result</h3><div><span class=\"chip\">" +
-              escapeHtml(order.resultClass) + "</span></div>";
-    else if (outcome)
-      body += "<h3>Outcome (result of order)</h3><pre class=\"json\">" +
-              escapeHtml(JSON.stringify(outcome, null, 2)) + "</pre>";
-    body += "<h3>Result raw data (last ESipa message from eSIM)</h3>";
-    body += order.rawData
-        ? '<pre class="hex">' + escapeHtml(order.rawData) + "</pre>"
-        : '<pre class="hex">(no raw data recorded yet)</pre>';
+    body += "<h3>Result</h3><div>" + resultPill(order) +
+            (order.demo && order.demo.outcome && order.demo.outcome.length
+                ? '<pre class="json" style="margin-top:8px">' + escapeHtml(JSON.stringify(order.demo.outcome, null, 2)) + "</pre>" : "") + "</div>";
+    body += "<h3>Result raw data (last ESipa message from the eSIM)</h3>";
+    body += order.resultDer ? hexDump(order.resultDer, "ESipa message")
+                            : '<div class="hint">(no raw data recorded yet)</div>';
     body += "<h3>Interpretation (SGP.32 v1.2 ASN.1)</h3>";
-    body += order.interpretation
-        ? '<ul class="tree">' + renderTree(order.interpretation) + "</ul>"
-        : '<div class="hint">nothing to interpret yet &mdash; the eSIM has not answered</div>';
-    body += '<div style="margin-top:12px">' +
-            '<button class="small" onclick="event.stopPropagation();location.hash=\'#/trace/' +
-            order.resourceId + '\'">protocol trace</button> ' +
-            '<button class="small danger" ' +
-            'onclick="deleteOrder(event, \'' + order.facility + "', '" + order.resourceId +
-            '\')">delete order</button></div>';
+    const tree = order.demo && order.demo.interpretation ? order.demo.interpretation : derTree(order.resultDer);
+    body += tree ? treeTable(tree)
+                 : '<div class="hint">nothing to interpret yet &mdash; the eSIM has not answered</div>';
   }
-  return '<div class="order' + (open ? " open" : "") + '">' +
-         '<div class="order-head" onclick="toggleOrder(\'' + key + '\')">' +
-         statusBadge(order) +
-         '<span class="chip">' + order.facility + "</span>" +
-         '<span class="eid">' + (order.resource ? order.resource.eidValue : "") + "</span>" +
-         '<span class="rid">' + order.resourceId + "</span>" +
-         '<span class="chip">' + date.toLocaleString() + "</span>" +
-         "</div><div class=\"order-body\">" + body + "</div></div>";
+  body += '<div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">' +
+          '<a class="btn sm" href="#/trace/' + order.resourceId + '" onclick="event.stopPropagation()">' + icon("waypoints", "sm") + "protocol trace</a>" +
+          '<a class="btn sm" href="#/device/' + order.eidValue + '" onclick="event.stopPropagation()">' + icon("smartphone", "sm") + "device</a>" +
+          '<span style="flex:1"></span>' +
+          '<button class="btn sm danger" onclick="deleteOrder(event, \'' + order.facility + "', '" + order.resourceId + '\')">' +
+          icon("trash", "sm") + "delete order</button></div>";
+  return body + "</div>";
+}
+const ORDER_PAYLOAD_NAMES = { psmo: "EuiccPackage (psmoList)", eco: "EuiccPackage (ecoList)", edr: "IpaEuiccDataRequest",
+                              download: "ProfileDownloadData", ipaconfig: "IpaConfigOperation", euicc: "EuiccParamOps" };
+
+function renderOrderRows() {
+  const container = document.getElementById("orders");
+  if (!container) return;
+  const orders = visibleOrders();
+  const hint = document.getElementById("ordersHint");
+  if (hint) hint.textContent = orders.length + " of " + ordersCache.length + " orders" +
+      (orderEidFilter ? " of this device" : "") + " · click a line to unfold it";
+  const foldButton = document.getElementById("foldAllBtn");
+  if (foldButton) {
+    const anyOpen = orders.some(order => expanded.has(orderKey(order)));
+    foldButton.innerHTML = icon(anyOpen ? "fold" : "unfold", "xs") + (anyOpen ? "Fold all" : "Unfold all");
+  }
+  if (!orders.length) {
+    container.innerHTML = '<div class="card">' + emptyState("orders",
+        ordersCache.length ? "No order matches the filter" : "No orders" + (orderEidFilter ? " for this device" : "") + " yet",
+        ordersCache.length ? "" : "create one with the button above, or audit the device") + "</div>";
+    return;
+  }
+  let rows = "";
+  for (const order of orders) {
+    const key = orderKey(order);
+    const open = expanded.has(key);
+    rows += '<tr class="row' + (open ? " open" : "") + '" onclick="toggleOrder(\'' + key + '\')">' +
+        '<td class="chev">' + icon("chevron", "sm") + "</td>" +
+        "<td>" + statusPill(order) + "</td>" +
+        "<td>" + facilityBadge(order.facility) +
+        (order.auditId ? ' <span class="pill xs warn" title="step of audit ' + escapeHtml(order.auditId) + '">audit step</span>' : "") + "</td>" +
+        '<td class="m"><a href="#/device/' + order.eidValue + '" onclick="event.stopPropagation()">' + order.eidValue.slice(0, 10) + "&hellip;</a></td>" +
+        '<td class="m" title="' + escapeHtml(order.resourceId) + '">' + shortId(order.resourceId) + "</td>" +
+        '<td class="t">' + fmtDate(order.timestamp) + "</td>" +
+        "<td>" + resultPill(order) + "</td></tr>";
+    if (open) rows += '<tr class="detail"><td colspan="7">' + renderOrderDetail(order) + "</td></tr>";
+  }
+  container.innerHTML = '<div class="card"><div class="tblwrap"><table class="tbl"><thead><tr><th></th><th>Status</th>' +
+      "<th>Facility</th><th>EID</th><th>Order</th><th>Last change</th><th>Result</th></tr></thead><tbody>" + rows +
+      "</tbody></table></div></div>";
 }
 
 function toggleOrder(key) {
   if (expanded.has(key)) expanded.delete(key); else expanded.add(key);
-  refreshOrders();
+  renderOrderRows();
 }
 
 async function deleteOrder(event, facility, resourceId) {
@@ -1517,35 +2600,48 @@ async function deleteOrder(event, facility, resourceId) {
   refreshOrders();
 }
 
-async function refreshOrders() {
+// One listOrders round trip on the operator channel (the demo mode maps
+// its captured orders to the same shape).
+async function fetchOrders() {
+  if (!DEMO) return OP.listOrders();
+  return demoStore.orders.map(order => {
+    let resultClass;
+    if (order.status === "done") {
+      if (order.auditReport) resultClass = order.auditReport.status === "complete" ? "success" : "failure";
+      else {
+        const outcome = JSON.stringify(order.outcome || []);
+        const failed = /error|Error|stuckOrder|noshowOrder|abortedOrder|badOrder|Mismatch/.test(outcome) &&
+                       !/"ok"/.test(outcome) && !/appletParameters/.test(outcome);
+        resultClass = failed ? "failure" : "success";
+      }
+    }
+    return { resourceId: order.resourceId, facility: order.facility, eidValue: order.resource.eidValue,
+             status: order.status, timestamp: parseInt(order.timestamp, 10), orderDer: null,
+             resultDer: order.rawData, resultClass: resultClass, auditReport: order.auditReport || null,
+             auditId: (order.resource.order && order.resource.order.auditId) || null, demo: order };
+  });
+}
+
+async function refreshOrders(silent) {
   const container = document.getElementById("orders");
   if (!container) return;
-  const orders = [];
-  for (const facility of FACILITIES) {
-    let list;
-    try {
-      list = await (await apiFetch("/" + facility + "/list/")).json();
-    } catch (e) { continue; }
-    for (const resourceId of list.resourceIdList || []) {
-      try {
-        const detail = await (await apiFetch("/" + facility + "/interpret/" + resourceId)).json();
-        detail.facility = facility;
-        detail.resourceId = resourceId;
-        if (orderEidFilter && (!detail.resource || detail.resource.eidValue !== orderEidFilter))
-          continue;
-        orders.push(detail);
-      } catch (e) { /* ignore */ }
-    }
+  let orders;
+  try {
+    orders = await fetchOrders();
+  } catch (e) {
+    if (silent) return;
+    container.innerHTML = '<div class="card">' + emptyState("alert", "Cannot load the orders", escapeHtml(String(e.message || e))) + "</div>";
+    return;
   }
-  orders.sort((a, b) => parseInt(b.timestamp || 0, 10) - parseInt(a.timestamp || 0, 10));
-  container.innerHTML = orders.length
-      ? orders.map(renderOrder).join("")
-      : '<div class="empty">no orders' + (orderEidFilter ? " for this EID" : "") + " yet</div>";
+  if (orderEidFilter) orders = orders.filter(order => order.eidValue.toUpperCase() === orderEidFilter);
+  orders.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+  ordersCache = orders;
+  renderOrderRows();
 }
 
 (async () => {
   await detectBackend();
-  loadInfo();
+  await loadInfo();
   route();
   liveLoop();
 })();

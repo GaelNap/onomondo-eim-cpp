@@ -46,8 +46,14 @@ the eIM exclusively over the operator ASN.1 channel. (see also [Web UI](doc/webu
 `contrib/run_demo.sh` starts the eIM and opens the UI as a desktop app window (Chromium `--app` mode) or in the
 default browser.
 
-The UI can also be previewed standalone (demo mode, no C++ backend needed): `node webui/serve.js` locally, or import
-the repository into Bolt.new / StackBlitz which picks up the root `package.json` automatically.
+The UI can also be previewed standalone (demo mode, no C++ backend needed): `npm install && npm run dev` locally
+(a Vite file server on http://localhost:3000; `npm run serve` is the zero-dependency alternative), or open the
+`webui/` folder - a self-contained preview project - in the browser:
+
+* Bolt.new: `https://bolt.new/github.com/GaelNap/onomondo-eim-cpp/tree/main/webui`
+* StackBlitz: `https://stackblitz.com/github/GaelNap/onomondo-eim-cpp/tree/main/webui`
+
+(replace `main` by the branch to preview; see [doc/webui.md](doc/webui.md) for the details).
 
 
 Getting Started

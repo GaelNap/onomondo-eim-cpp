@@ -1,0 +1,5 @@
+This is the web UI of onomondo-eim (an SGP.32 eIM): plain HTML/CSS/JS, no
+framework, no build step. `npm run dev` starts a Vite file server on port
+3000 that serves index.html as it is; without an eIM backend the page runs
+in its demo mode (captured dataset, simulated eSIM). Keep it dependency-free:
+do not add frameworks, CSS libraries or a build step.

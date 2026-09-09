@@ -1,0 +1,8 @@
+This repository is the onomondo-eim SGP.32 eIM (a C++ application, not
+runnable in the browser) plus its web UI in webui/ (plain HTML/CSS/JS, no
+framework, no build step). In Bolt only the web UI is relevant: `npm run dev`
+starts a Vite file server on port 3000 that serves webui/index.html; without
+an eIM backend the page switches to its demo mode (captured dataset,
+simulated eSIM). Keep the UI dependency-free: do not add frameworks, CSS
+libraries or a build step, and do not modify the C++ sources or the ASN.1
+definitions from here.

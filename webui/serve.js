@@ -3,9 +3,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
 // Zero dependency static server for previewing the onomondo-eim web UI
-// without the C++ backend (locally or on Bolt.new / StackBlitz). The UI
-// detects that no eIM REST API is answering and switches to its built-in
-// demo mode (see demo-data.js).
+// without the C++ backend. The UI detects that no eIM operator endpoint is
+// answering and switches to its built-in demo mode (see demo-data.js).
+//
+// This is the fallback for machines without npm: the default preview
+// server is Vite (`npm run dev`, see vite.config.mjs), which Bolt.new and
+// StackBlitz start automatically when the project is opened.
 //
 // Usage: node webui/serve.js   ->  http://localhost:3000
 

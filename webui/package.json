@@ -1,0 +1,14 @@
+{
+  "name": "onomondo-eim-webui",
+  "version": "0.0.2",
+  "private": true,
+  "description": "Web UI of onomondo-eim as a standalone preview project (demo mode, no C++ backend required): Vite serves the same static files the eIM serves at /ui.",
+  "scripts": {
+    "dev": "vite",
+    "start": "vite",
+    "serve": "node serve.js"
+  },
+  "devDependencies": {
+    "vite": "^5.4.10"
+  }
+}

@@ -1,0 +1,17 @@
+# Hidden from Bolt's AI context: the C++ eIM, its tests, the vendored
+# libraries, the GSMA specifications and the key material are not needed to
+# preview or edit the web UI (webui/). Bolt still imports the files.
+src/*
+tests/*
+tools/*
+third_party/*
+asn1/*
+config/*
+contrib/*
+doc/*.pdf
+doc/*.zip
+doc/plan/*
+CMakeLists.txt
+CODEOWNERS
+package-lock.json
+webui/package-lock.json

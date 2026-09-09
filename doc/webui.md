@@ -53,15 +53,19 @@ is simulated the same way (the fake card reports slightly changed memory
 figures), and the main demo device carries a completed audit with a few
 discrepancies so the report and the markers can be seen right away.
 
-Ways to preview:
+The `webui/` folder is a self-contained preview project: its
+`package.json` starts a Vite development server (`vite.config.mjs`, port
+3000) that serves `index.html`, `demo-data.js` and `js/*.js` exactly as
+they are - Vite is only used as a file server, the UI still has no build
+step. The root `package.json` runs the same server from the repository
+root. Ways to preview:
 
-* **Local, with node**:
+* **Local, with node** (once: `npm install`):
 
   ```
-  $ node webui/serve.js        # or: npm run dev
+  $ npm run dev                # Vite file server, http://localhost:3000
+  $ npm run serve              # zero-dependency alternative: node webui/serve.js
   ```
-
-  then open http://localhost:3000
 
 * **Local, any static server**:
 
@@ -69,9 +73,29 @@ Ways to preview:
   $ cd webui && python3 -m http.server 3000
   ```
 
-* **Bolt.new / StackBlitz**: import the GitHub repository; the root
-  `package.json` makes it run `node webui/serve.js` automatically (`dev`
-  script). Open the preview and the UI starts in demo mode.
+* **Bolt.new**: open the `webui/` folder of the branch to preview, e.g.
+
+  ```
+  https://bolt.new/github.com/GaelNap/onomondo-eim-cpp/tree/main/webui
+  ```
+
+  (or *Import from URL* in Bolt with the GitHub URL of that folder). Bolt
+  installs Vite and starts `npm run dev`; the preview panel opens on port
+  3000 with the UI in demo mode. Importing the whole repository works as
+  well (the root `package.json` starts the same server) but is heavier -
+  the C++ sources, the vendored libraries and the GSMA PDFs come along;
+  `.bolt/ignore` keeps them out of the AI context and `.bolt/prompt`
+  tells Bolt what the project is. If the preview panel stays empty, run
+  `npm run dev` in Bolt's terminal (or ask Bolt to start the dev server).
+
+* **StackBlitz**: `.stackblitzrc` starts `npm run dev` after the install:
+
+  ```
+  https://stackblitz.com/github/GaelNap/onomondo-eim-cpp/tree/main/webui
+  ```
+
+Replace `main` by the branch to preview (a `/tree/<branch>` segment; the
+`webui` path opens only the preview project).
 
 To refresh the demo dataset after UI/backend changes, run a local eIM with
 a simulated card and re-capture (see the capture notes in the dataset file

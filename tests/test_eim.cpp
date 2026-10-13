@@ -5,6 +5,9 @@
 // Port of the Erlang common test suites (onomondo_eim_SUITE.erl and
 // esipa_asn1_handler_SUITE.erl) plus an end-to-end REST -> ESipa flow test.
 
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <thread>
 
 #include <httplib.h>
@@ -308,12 +311,6 @@ static void test_psmo_end_to_end(int esipa_port, int rest_port)
     CHECK(tree.find("euiccPackageResultSigned") != std::string::npos);
     CHECK(tree.find("\"enableResult\"") != std::string::npos);
     CHECK(tree.find("\"meaning\":\"ok\"") != std::string::npos);
-
-    // the web UI is served
-    httplib::Result ui = rest_client.Get("/ui");
-    CHECK(ui && ui->status == 200);
-    if (ui)
-        CHECK(ui->body.find("onomondo-eim") != std::string::npos);
 
     // the device endpoints know the eUICC (created on its first poll)
     httplib::Result device_list = rest_client.Get("/device/list");
@@ -945,9 +942,135 @@ static void test_op_channel(int rest_port)
     CHECK(gone.children().empty());
 }
 
+// A stand-in for the Vite build of the web UI: <root>/dist is served, the
+// file <root>/secret.txt next to it must stay out of reach.
+static const char *const WEBUI_INDEX = "<!DOCTYPE html><title>onomondo-eim</title>\n";
+static const char *const WEBUI_ASSET = "console.log(\"app\");\n";
+static const char *const WEBUI_SECRET = "not part of the web UI\n";
+
+static void write_file(const std::filesystem::path &path, const std::string &content)
+{
+    std::ofstream(path, std::ios::binary) << content;
+}
+
+static std::filesystem::path make_webui_fixture()
+{
+    std::string root = (std::filesystem::temp_directory_path() / "test_eim_webui_XXXXXX").string();
+    if (!mkdtemp(root.data())) {
+        perror("mkdtemp");
+        exit(1);
+    }
+    std::filesystem::create_directories(std::filesystem::path(root) / "dist" / "assets");
+    write_file(std::filesystem::path(root) / "dist" / "index.html", WEBUI_INDEX);
+    write_file(std::filesystem::path(root) / "dist" / "assets" / "app.js", WEBUI_ASSET);
+    write_file(std::filesystem::path(root) / "secret.txt", WEBUI_SECRET);
+    return root;
+}
+
+// The web UI build (webui_path) is served as static files below /ui/.
+static void test_webui(int rest_port)
+{
+    httplib::Client client("127.0.0.1", rest_port);
+
+    httplib::Result res = client.Get("/ui");
+    CHECK(res && res->status == 301);
+    if (res)
+        CHECK_EQ(res->get_header_value("Location"), "/ui/");
+
+    res = client.Get("/ui/");
+    CHECK(res && res->status == 200);
+    if (res) {
+        CHECK_EQ(res->get_header_value("Content-Type"), "text/html");
+        CHECK_EQ(res->get_header_value("Cache-Control"), "no-cache");
+        CHECK_EQ(res->body, WEBUI_INDEX);
+    }
+
+    res = client.Get("/ui/assets/app.js");
+    CHECK(res && res->status == 200);
+    if (res) {
+        CHECK_EQ(res->get_header_value("Content-Type"), "text/javascript");
+        CHECK_EQ(res->get_header_value("Cache-Control"), "public, max-age=31536000, immutable");
+        CHECK_EQ(res->body, WEBUI_ASSET);
+    }
+    res = client.Head("/ui/assets/app.js");
+    CHECK(res && res->status == 200);
+    if (res)
+        CHECK_EQ(res->get_header_value("Cache-Control"), "public, max-age=31536000, immutable");
+
+    // Missing files and directories (no listing, no redirect).
+    for (const char *path : {"/ui/missing.html", "/ui/assets/missing.js", "/ui/assets",
+                             "/ui/assets/", "/ui//assets", "/ui/index.html/"}) {
+        res = client.Get(path);
+        CHECK(res && res->status == 404);
+        if (res)
+            CHECK(!res->has_header("Location"));
+    }
+
+    // Nothing outside webui_path is reachable.
+    for (const char *path :
+         {"/ui/../secret.txt", "/ui/%2e%2e/secret.txt", "/ui/%2E%2E%2Fsecret.txt",
+          "/ui/..%2fsecret.txt", "/ui/assets/../../secret.txt", "/ui//../secret.txt",
+          "/ui/..\\secret.txt", "/ui/..%5csecret.txt", "/ui/../dist/../secret.txt"}) {
+        res = client.Get(path);
+        CHECK(res && res->status == 404);
+        if (res)
+            CHECK(res->body.find(WEBUI_SECRET) == std::string::npos);
+    }
+}
+
+// Run "check" against an additional REST server constructed with "variant"
+// (the routes are set up from the configuration at construction time).
+template <typename Check>
+static void with_rest_server(const Config &variant, Check check)
+{
+    Config cfg = config();
+    set_config(variant);
+    rest::Server server;
+    set_config(cfg);
+    int port = server.bind();
+    CHECK(port > 0);
+    std::thread thread([&server] { server.listen_after_bind(); });
+    check(port);
+    server.stop();
+    thread.join();
+}
+
+// Without a built web UI, /ui/ explains how to build it.
+static void test_webui_missing(const std::string &webui_path)
+{
+    Config missing = config();
+    missing.webui_path = webui_path;
+    with_rest_server(missing, [](int port) {
+        httplib::Client client("127.0.0.1", port);
+        httplib::Result res = client.Get("/ui/");
+        CHECK(res && res->status == 404);
+        if (res) {
+            CHECK_EQ(res->get_header_value("Content-Type"), "text/plain");
+            CHECK(res->body.find("npm ci && npm run build") != std::string::npos);
+        }
+        res = client.Get("/ui");
+        CHECK(res && res->status == 301);
+    });
+}
+
+// The web UI stays served with the legacy JSON API off (the shipped default).
+static void test_webui_json_disabled()
+{
+    Config json_off = config();
+    json_off.rest_json_enable = false;
+    with_rest_server(json_off, [](int port) {
+        httplib::Client client("127.0.0.1", port);
+        httplib::Result res = client.Get("/device/list");
+        CHECK(res && res->status == 404);
+        test_webui(port);
+    });
+}
+
 int main()
 {
+    std::filesystem::path webui_root = make_webui_fixture();
     Config cfg;
+    cfg.webui_path = (webui_root / "dist").string();
     cfg.db_path = "build/test_eim.db";
     cfg.esipa_ssl_disable = true;
     cfg.es9p_ssl_disable = true;
@@ -977,11 +1100,15 @@ int main()
     test_direct_download(esipa_port, rest_port);
     test_events_and_trace(esipa_port, rest_port);
     test_op_channel(rest_port);
+    test_webui(rest_port);
+    test_webui_missing((webui_root / "missing").string());
+    test_webui_json_disabled();
 
     esipa_server.stop();
     rest_server.stop();
     esipa_thread.join();
     rest_thread.join();
     db::shutdown();
+    std::filesystem::remove_all(webui_root);
     return test_result("test_eim");
 }

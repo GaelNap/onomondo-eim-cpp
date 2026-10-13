@@ -34,16 +34,29 @@ next release.
 
 ### Web UI
 
-A browser based UI (served at `http://127.0.0.1:8080/ui` by default) to manage the device fleet, create
+A browser based UI (served at `http://127.0.0.1:8080/ui/` by default) to manage the device fleet, create
 PSMO/eCO/eDR/download and custom (applet configuration) orders, and follow live states and results: the UI
 long-polls the operator event stream, shows a live protocol timeline (every ESipa/ES9+ message with its DER and
 ASN.1 tree) and talks to the eIM exclusively over the operator ASN.1 channel. (see also [Web UI](doc/webui.md))
 
-`contrib/run_demo.sh` starts the eIM and opens the UI as a desktop app window (Chromium `--app` mode) or in the
+The UI is a [Vite](https://vite.dev) 8 + [Tailwind CSS](https://tailwindcss.com) 4 project (sources in `webui/`)
+and has to be built before the eIM can serve it - once, and again after every change of its sources. This needs
+Node.js ^20.19.0 or >= 22.12.0 with npm:
+
+```
+  npm ci
+  npm run build
+```
+
+The build output (`webui/dist`, configuration parameter `webui_path`) is served by the eIM at `/ui/`;
+`cmake --build build --target webui` runs the same two steps. `contrib/run_demo.sh` builds the UI when
+`webui/dist` is missing, starts the eIM and opens the UI as a desktop app window (Chromium `--app` mode) or in the
 default browser.
 
-The UI can also be previewed standalone (demo mode, no C++ backend needed): `node webui/serve.js` locally, or import
-the repository into Bolt.new / StackBlitz which picks up the root `package.json` automatically.
+For UI development, `npm run dev` starts the Vite dev server (`http://localhost:5173/`, reloads on every source
+change) and forwards the operator channel (`/op`) to the eIM at `EIM_URL` (default `http://127.0.0.1:8080`).
+When no eIM answers there, the UI switches to its demo mode (captured data, simulated orders), so it can be
+previewed without the C++ backend - also on Bolt.new / StackBlitz: import the repository and run `npm run dev`.
 
 
 Getting Started
@@ -58,11 +71,16 @@ Required to compile and run the onomondo_eim application:
     * OpenSSL (libssl-dev)
     * SQLite3 (libsqlite3-dev)
 
+Required to build the web UI (not needed for the eIM itself):
+
+    * Node.js ^20.19.0 or >= 22.12.0, with npm
+
 Build and run with:
 
 ```
   cmake -S . -B build
   cmake --build build -j$(nproc)
+  npm ci && npm run build        # the web UI, served at /ui/
   ./build/onomondo_eim
 ```
 

@@ -5,7 +5,8 @@
 # One-shot demo launcher: starts the eIM (config/eim.json by default) and
 # opens the live web UI - as a desktop app window when a Chromium-family
 # browser is available (--app mode, no address bar), in the default browser
-# otherwise. Ctrl-C stops the eIM again.
+# otherwise. Ctrl-C stops the eIM again. Brings the eIM build and the web UI
+# build (webui/dist, needs Node.js and npm) up to date first.
 #
 # usage: contrib/run_demo.sh [config.json]
 
@@ -15,15 +16,52 @@ cd "$(dirname "$0")/.."
 CONFIG="${1:-config/eim.json}"
 BINARY="build/onomondo_eim"
 
-if [ ! -x "$BINARY" ]; then
-    echo "building onomondo_eim first ..."
+# Incremental builds are cheap when nothing changed, and they never leave a
+# binary or a UI bundle from before the last source change in place.
+if [ ! -f build/CMakeCache.txt ]; then
     cmake -S . -B build
-    cmake --build build -j"$(nproc)"
+fi
+cmake --build build -j"$(nproc)"
+
+# Vite 8 needs Node.js ^20.19.0 or >= 22.12.0 (see engines in package.json).
+node_version_ok() {
+    local version major minor
+    version=$(node --version 2> /dev/null) || return 1
+    version="${version#v}"
+    major="${version%%.*}"
+    minor="${version#*.}"
+    minor="${minor%%.*}"
+    case "$major" in '' | *[!0-9]*) return 1 ;; esac
+    case "$minor" in '' | *[!0-9]*) return 1 ;; esac
+    [ "$major" -gt 22 ] ||
+        { [ "$major" -eq 22 ] && [ "$minor" -ge 12 ]; } ||
+        { [ "$major" -eq 20 ] && [ "$minor" -ge 19 ]; }
+}
+
+if command -v node > /dev/null && command -v npm > /dev/null && node_version_ok; then
+    if [ ! -f node_modules/.package-lock.json ] ||
+        [ package-lock.json -nt node_modules/.package-lock.json ]; then
+        npm ci
+    fi
+    npm run build
+elif [ ! -f webui/dist/index.html ]; then
+    if ! command -v node > /dev/null || ! command -v npm > /dev/null; then
+        echo "error: the web UI is not built and node/npm are not installed." >&2
+        echo "Install Node.js ^20.19.0 or >= 22.12.0 (with npm) and run this script again," >&2
+        echo "or build webui/dist elsewhere and copy it here (see doc/webui.md)." >&2
+    else
+        echo "error: Node.js $(node --version) cannot build the web UI:" >&2
+        echo "Vite needs Node.js ^20.19.0 or >= 22.12.0 (see doc/webui.md)." >&2
+    fi
+    exit 1
+else
+    echo "warning: cannot rebuild the web UI (needs Node.js ^20.19.0 or >= 22.12.0 with npm);" >&2
+    echo "serving the existing webui/dist, which may be older than its sources." >&2
 fi
 
 REST_PORT=$(sed -n 's/.*"rest_port"[^0-9]*\([0-9]*\).*/\1/p' "$CONFIG")
 REST_PORT="${REST_PORT:-8080}"
-UI_URL="http://127.0.0.1:${REST_PORT}/ui"
+UI_URL="http://127.0.0.1:${REST_PORT}/ui/"
 
 mkdir -p db
 "$BINARY" "$CONFIG" &
@@ -32,7 +70,7 @@ trap 'echo; echo "stopping eIM ..."; kill $EIM_PID 2>/dev/null; wait $EIM_PID 2>
 
 echo -n "waiting for the eIM REST/operator server on port $REST_PORT "
 for _ in $(seq 1 50); do
-    if curl -s -o /dev/null "http://127.0.0.1:${REST_PORT}/ui"; then
+    if curl -s -o /dev/null "$UI_URL"; then
         break
     fi
     echo -n "."

@@ -23,6 +23,7 @@
     ],
     "db_path": "db/onomondo_eim.db",
     "log_level": "notice",
+    "webui_path": "webui/dist",
     "esipa_ssl_chain": "config/demo_eim_tls_chain.crt",
     "esipa_ssl_groups": "P-256",
     "esipa_ssl_strict_sni": false,

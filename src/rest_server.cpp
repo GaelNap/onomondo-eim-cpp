@@ -5,6 +5,7 @@
 #include "rest_server.hpp"
 
 #include <ctime>
+#include <filesystem>
 #include <set>
 #include <unistd.h>
 
@@ -296,28 +297,68 @@ void handle_device_label(const httplib::Request &req, httplib::Response &res,
     res.set_content("{\"status\": \"ok\"}", "application/json");
 }
 
-// Serve the order management web UI (a self contained HTML page).
-void handle_ui(const httplib::Request &, httplib::Response &res)
+// The web UI is a Vite build (webui_path, see doc/webui.md) served as static
+// files. The page loads its scripts and styles through relative URLs
+// (./assets/...), which only resolve below the trailing slash - /ui itself
+// redirects there.
+const std::string UI_MOUNT = "/ui/";
+
+// index.html keeps its name across builds and must be revalidated on every
+// load; Vite names everything under assets/ after its content hash, so the
+// file behind such a URL never changes.
+const char *const UI_CACHE_PAGE = "no-cache";
+const char *const UI_CACHE_ASSETS = "public, max-age=31536000, immutable";
+
+// cpp-httplib answers a request for a directory below a mount point with a
+// redirect that drops the mount point (/ui/assets -> /assets/, and
+// /ui//assets -> //assets/, which a browser reads as another host). The UI
+// links no directory, so such a request is simply not found.
+bool is_ui_directory(const std::string &webui_path, const std::string &path)
 {
-    try {
-        res.set_content(read_file(config().webui_path + "/index.html"), "text/html");
-    } catch (const std::exception &e) {
-        LOG_ERROR("REST: cannot serve web UI: ", e.what());
-        res.status = 404;
-        res.set_content("web UI not found (check the webui_path configuration)", "text/plain");
-    }
+    if (path.size() <= UI_MOUNT.size() || path.compare(0, UI_MOUNT.size(), UI_MOUNT) != 0)
+        return false;
+    std::error_code ec;
+    return std::filesystem::is_directory(webui_path + "/" + path.substr(UI_MOUNT.size()), ec);
 }
 
-// The demo dataset referenced by the UI (only actually used when the UI
-// runs without a backend; served here so the script tag resolves).
-void handle_demo_data(const httplib::Request &, httplib::Response &res)
+void setup_ui_routes(httplib::Server &server)
 {
-    try {
-        res.set_content(read_file(config().webui_path + "/demo-data.js"), "text/javascript");
-    } catch (const std::exception &) {
+    const std::string webui_path = config().webui_path;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(webui_path + "/index.html", ec))
+        LOG_NOTICE("REST: web UI not found (", webui_path, "/index.html is missing) - build it "
+                   "with 'npm ci && npm run build', see doc/webui.md");
+
+    // The mount points are tried in order: the content-hashed assets first.
+    server.set_mount_point(UI_MOUNT + "assets/", webui_path + "/assets",
+                           {{"Cache-Control", UI_CACHE_ASSETS}});
+    server.set_mount_point(UI_MOUNT, webui_path, {{"Cache-Control", UI_CACHE_PAGE}});
+
+    server.set_pre_routing_handler(
+        [webui_path](const httplib::Request &req, httplib::Response &res) {
+            if (!is_ui_directory(webui_path, req.path))
+                return httplib::Server::HandlerResponse::Unhandled;
+            res.status = 404;
+            return httplib::Server::HandlerResponse::Handled;
+        });
+
+    server.Get("/ui", [](const httplib::Request &, httplib::Response &res) {
+        res.set_redirect(UI_MOUNT, httplib::StatusCode::MovedPermanently_301);
+    });
+    // Only reached when the mount point has no index.html to serve.
+    server.Get(UI_MOUNT, [webui_path](const httplib::Request &, httplib::Response &res) {
         res.status = 404;
-        res.set_content("// no demo data", "text/javascript");
-    }
+        res.set_content("onomondo-eim: the web UI is not built (" + webui_path +
+                            "/index.html does not exist).\n\n"
+                            "Build it in the onomondo-eim source tree (needs Node.js and npm, "
+                            "see doc/webui.md):\n\n"
+                            "    npm ci && npm run build\n\n"
+                            "or through CMake:\n\n"
+                            "    cmake --build build --target webui\n\n"
+                            "then restart the eIM. The webui_path configuration parameter "
+                            "selects the directory that is served.\n",
+                        "text/plain");
+    });
 }
 
 // Output a list with basic information about the eIM instance
@@ -368,26 +409,13 @@ void setup_routes(httplib::Server &server)
     // The operator ASN.1 channel shares this listener; /op/... is fixed and
     // never clashes with the facility routes below.
     op::setup_routes(server);
+    setup_ui_routes(server);
 
     // The legacy JSON REST API is deprecated (default off, removed in the
     // next release) - the operator ASN.1 channel above replaces it. The
-    // web UI and the info page below stay available either way.
-    // Web UI assets (the TLV codec and the operator-channel client).
-    server.Get(R"(/js/([0-9a-z-]+\.js))",
-               [](const httplib::Request &req, httplib::Response &res) {
-                   try {
-                       res.set_content(read_file(config().webui_path + "/js/" +
-                                                 std::string(req.matches[1])),
-                                       "text/javascript");
-                   } catch (const std::exception &) {
-                       res.status = 404;
-                   }
-               });
-
+    // web UI above and the info page below stay available either way.
     if (!config().rest_json_enable) {
         LOG_NOTICE("REST: legacy JSON API disabled (rest_json_enable=false)");
-        server.Get("/ui", handle_ui);
-        server.Get("/demo-data.js", handle_demo_data);
         server.Get("/", handle_info);
         return;
     }
@@ -448,8 +476,6 @@ void setup_routes(httplib::Server &server)
                    }
                    handle_interpret(req, res, facility, req.matches[2]);
                });
-    server.Get("/ui", handle_ui);
-    server.Get("/demo-data.js", handle_demo_data);
     server.Get("/", handle_info);
 }
 

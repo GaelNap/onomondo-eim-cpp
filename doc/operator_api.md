@@ -14,7 +14,7 @@ One request per `POST /op/asn1` on the REST server port, with
 alternative with the *same* tag (the pairing style of ESipa, SGP.32
 section 6.3.1). The module is `asn1/EimOperatorDefinitions.asn`
 (reference-only - the implementation is a hand-rolled TLV codec, see
-`src/op_server.cpp`, `webui/js/op-client.js` and `tools/eimopctl.cpp`).
+`src/op_server.cpp`, `webui/src/op-client.js` and `tools/eimopctl.cpp`).
 
 ## Verbs
 

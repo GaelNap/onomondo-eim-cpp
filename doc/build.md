@@ -21,6 +21,15 @@ not have to be installed:
 * [cpp-httplib](https://github.com/yhirose/cpp-httplib) (HTTP/HTTPS server and client)
 * [nlohmann/json](https://github.com/nlohmann/json) (JSON)
 
+The web UI (see [webui.md](webui.md)) is built separately with
+[Vite](https://vite.dev) and additionally needs:
+
+* Node.js ^20.19.0 or >= 22.12.0, with npm
+
+(The Node.js package of a distribution may be older than that; see
+https://nodejs.org for current releases.) Node.js is not needed to build or
+run the eIM itself - only to build the UI it serves.
+
 #### Building
 
 ```
@@ -29,6 +38,17 @@ $ cmake --build build -j$(nproc)
 ```
 
 This produces the `build/onomondo_eim` executable.
+
+The web UI is built from the source tree with npm (or, equivalently, with
+the opt-in CMake target `webui`):
+
+```
+$ npm ci && npm run build                # or: cmake --build build --target webui
+```
+
+This produces `webui/dist`, which the eIM serves at `/ui/` (see `webui_path`
+below). Without it the eIM runs normally, `/ui/` then only explains how to
+build the UI.
 
 #### Running
 
@@ -101,7 +121,9 @@ simplify the creation of protocol traces.
 * `rest_timeout_expired`: Configure timeout until the REST API user must lookup/delete the order via the REST API
 * `root_ci_certs`: Configure root certificates of the eUICC CI (to verify EUM and eUICC certificate)
 * `db_path`: Configure the location of the SQLite database file.
-* `webui_path`: Configure the directory that contains the web UI (`index.html`), served at `/ui` on the REST port.
+* `webui_path`: Configure the directory that contains the built web UI (`index.html` and `assets/`, the output of
+`npm run build`), served at `/ui/` on the REST port. The default is `webui/dist` (relative to the working directory
+of the eIM). See [webui.md](webui.md).
 * `log_level`: Configure the log level (`debug`, `info`, `notice` or `error`). The default setting is `notice`. For
 lab testing, the log level may be set to `info` for moderate verbosity and `debug` for increased verbosity (includes
 all message contents).

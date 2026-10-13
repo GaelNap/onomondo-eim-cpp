@@ -1,63 +1,134 @@
 Web UI
 ------
 
-onomondo-eim ships with a small web UI to create and monitor eUICC orders.
-It is served by the REST API server:
+onomondo-eim ships with a web UI to manage the device fleet and to create
+and monitor eUICC orders. It is served by the REST API server:
 
 ```
-http://<rest_ip>:<rest_port>/ui        (default: http://127.0.0.1:8080/ui)
+http://<rest_ip>:<rest_port>/ui/       (default: http://127.0.0.1:8080/ui/)
 ```
 
-The page (`webui/index.html` plus `webui/js/tlv.js` and
-`webui/js/op-client.js`, location configurable via the `webui_path`
-configuration parameter) talks to the eIM exclusively over the operator
-ASN.1 channel (`POST /op/asn1`, DER only - see
-[operator_api.md](operator_api.md)), so everything shown in the UI can also
-be done with `build/eimopctl` or plain DER requests.
+The UI talks to the eIM exclusively over the operator ASN.1 channel
+(`POST /op/asn1`, DER only - see [operator_api.md](operator_api.md)), so
+everything shown in the UI can also be done with `build/eimopctl` or plain
+DER requests.
 
 The UI is live: it long-polls the operator event stream, so order states,
 device activity and the **Protocol** page (a timeline of every ESipa/ES9+
 message, expandable to the raw DER and its ASN.1 tree) update the moment
 the eSIM talks to the eIM - no manual refresh needed.
 
-`contrib/run_demo.sh` builds/starts the eIM and opens the UI as a desktop
-app window (Chromium `--app` mode when available, browser tab otherwise).
+`contrib/run_demo.sh` builds the eIM and the UI when they are missing,
+starts the eIM and opens the UI as a desktop app window (Chromium `--app`
+mode when available, browser tab otherwise).
+
+### Sources and toolchain
+
+The UI is a [Vite](https://vite.dev) 8 project styled with
+[Tailwind CSS](https://tailwindcss.com) 4 (through the `@tailwindcss/vite`
+plugin). The npm project (`package.json`, `package-lock.json`,
+`vite.config.js`) lives in the repository root, the sources in `webui/`:
+
+* `webui/index.html`: the page shell and the entry point of the build,
+* `webui/src/main.js`: the page logic (hash routed pages, order forms,
+  demo mode),
+* `webui/src/op-client.js`: the operator ASN.1 channel client,
+* `webui/src/tlv.js`: the BER/DER TLV codec (the JS sibling of
+  `src/tlv.cpp`),
+* `webui/src/style.css`: the stylesheet (Tailwind CSS entry point; the design
+  tokens live in its `@theme` block as `--color-*` and `--font-mono`),
+* `webui/src/demo-data.js`: the demo dataset (only loaded in demo mode).
+
+Building or developing the UI requires Node.js ^20.19.0 or >= 22.12.0 (the
+requirement of Vite 8) with npm; `npm ci` refuses to install on an older
+Node.js (`engine-strict` in `.npmrc`). The eIM itself builds and runs
+without Node.js.
+
+### Building
+
+```
+$ npm ci              # install the toolchain pinned in package-lock.json
+$ npm run build       # build the UI into webui/dist
+```
+
+`cmake --build build --target webui` runs the same two commands (an opt-in
+target, not part of the default build).
+
+The output in `webui/dist` consists of static files only: `index.html` and
+the scripts and the stylesheet in `assets/`, whose file names carry a hash
+of their content. The page references its assets through relative URLs, so
+the same build works below `/ui/` on the eIM and at `/` on other web
+servers (the operator channel is always requested at `/op/asn1` of the
+serving host). `webui/dist` is not tracked by git; rebuild it after
+changing the sources.
+
+### How the eIM serves the UI
+
+The REST server serves the directory configured as `webui_path` (default
+`webui/dist`, relative to the working directory of the eIM) as static files
+below `/ui/`, whether or not the legacy JSON API is enabled
+(`rest_json_enable`). `/ui` redirects to `/ui/`.
+
+* `index.html` is sent with `Cache-Control: no-cache`, so browsers
+  revalidate it on every load and pick up a new build right away. The files
+  in `assets/` never change under their (content hashed) names and are sent
+  with `Cache-Control: public, max-age=31536000, immutable`.
+* Only files inside `webui_path` are served; paths leading outside of it,
+  directories and missing files are answered with 404.
+* When `index.html` is missing, the eIM logs a notice at startup and `/ui/`
+  answers with a plain text explanation of how to build the UI.
+
+The eIM looks for `webui_path` when it starts: restart it after building
+the UI for the first time. Later rebuilds are served without a restart.
+
+### Development server and preview
+
+```
+$ npm run dev         # Vite dev server: http://localhost:5173/
+$ npm run preview     # serves the build in webui/dist: http://localhost:4173/
+```
+
+`npm run dev` serves the sources directly and updates the page on every
+change; `npm run preview` serves the production build (run `npm run build`
+first). Both forward the operator channel (`/op/...`) to the eIM at
+`EIM_URL` (default `http://127.0.0.1:8080`, the default REST port):
+
+```
+$ EIM_URL=http://192.0.2.10:8080 npm run dev
+```
 
 ### Previewing the UI without the eIM (demo mode)
 
 The UI can be viewed standalone, without building or running the C++
-backend. When no eIM REST API is reachable, the page automatically switches
-to **demo mode** (indicated by a banner): it serves a dataset captured from
-a live onomondo-eim instance (`webui/demo-data.js`), so the device pages
-and the order results — including raw ESipa data and its SGP.32 v1.2
-interpretation — are authentic backend output. Orders created in demo mode
-are simulated locally: a fake eSIM "polls" a few seconds later and
-completes them (PENDING &rarr; IN&nbsp;PROGRESS &rarr; DONE).
+backend. When no eIM answers the operator channel, the page automatically
+switches to **demo mode** (indicated by a banner): it serves a dataset
+captured from a live onomondo-eim instance (`webui/src/demo-data.js`), so
+the device pages and the order results - including raw ESipa data - are
+authentic backend output. Orders created in demo mode are simulated
+locally: a fake eSIM "polls" a few seconds later and completes them
+(PENDING &rarr; IN&nbsp;PROGRESS &rarr; DONE).
 
 Ways to preview:
 
-* **Local, with node**:
+* **Local, with Node.js**: `npm run dev` (or `npm run preview`) while no eIM
+  is running at `EIM_URL`.
+* **Local, any static server** on a build:
 
   ```
-  $ node webui/serve.js        # or: npm run dev
+  $ cd webui/dist && python3 -m http.server 3000
   ```
 
-  then open http://localhost:3000
+  then open http://localhost:3000/
 
-* **Local, any static server**:
-
-  ```
-  $ cd webui && python3 -m http.server 3000
-  ```
-
-* **Bolt.new / StackBlitz**: import the GitHub repository; the root
-  `package.json` makes it run `node webui/serve.js` automatically (`dev`
-  script). Open the preview and the UI starts in demo mode.
+* **Bolt.new / StackBlitz**: import the GitHub repository and run
+  `npm run dev` (the `dev` script of the root `package.json`). Open the
+  preview and the UI starts in demo mode.
 
 To refresh the demo dataset after UI/backend changes, run a local eIM with
 a simulated card and re-capture (see the capture notes in the dataset file
-header). When the same page is served by a running eIM (at `/ui`), the
-backend is detected and the demo mode stays off.
+header). When the page is served by a running eIM (at `/ui/`), or the dev
+server reaches one at `EIM_URL`, the backend is detected and the demo mode
+stays off.
 
 ### Devices (home page)
 
@@ -98,11 +169,9 @@ Clicking an EID opens the device page with four sections:
 The `Create order` button jumps to the order page with the EID prefilled;
 the order list is then filtered to that device.
 
-The underlying REST endpoints are:
-
-* `GET /device/list`: all known devices,
-* `GET /device/info/{eid}`: full device information,
-* `POST /device/label/{eid}` with `{"label": "..."}`: set the custom label.
+The underlying operator channel verbs are `listDevices` (all known
+devices), `getDevice` (full device information) and `setDeviceLabel` (the
+custom label), see [operator_api.md](operator_api.md).
 
 ### Creating orders
 
@@ -180,21 +249,21 @@ complete within a few seconds.)
 
 ### Order results
 
-Clicking an order expands its details:
+Clicking an order expands its details (fetched with the `getOrder` verb of
+the operator channel):
 
-* **Order (as submitted)**: the original JSON order.
-* **Outcome (result of order)**: the JSON outcome as reported on the REST
-  API.
+* **Order (as submitted, SGP.32 v1.2 DER)**: the order payload as hex
+  encoded DER together with its decoded TLV tree (in demo mode: the
+  captured order).
+* **Result**: the result class of the order as classified by the eIM (in
+  demo mode: the captured outcome).
 * **Result raw data**: the last ESipa message received from the eSIM for
   this order, as hex encoded DER.
-* **Interpretation**: the same raw data decoded field by field according to
-  the GSMA SGP.32 v1.2 ASN.1 definitions
-  (`asn1/sgp.32-1.2-Final_IPAe_configuration.asn`). Named INTEGER values and
-  BIT STRING flags are shown with their symbolic meaning (e.g.
-  `enableResult = 0 — ok`).
+* **Interpretation**: the same raw data decoded into its TLV tree, with
+  the well-known SGP.32/SGP.22 tags named (decoded in the browser by
+  `webui/src/tlv.js`; in demo mode: the captured interpretation).
 
-The interpretation is produced server side by the
-`GET /{facility}/interpret/{resourceId}` endpoint, which returns the same
-data as `lookup` plus the `rawData` (hex) and `interpretation` (annotated
-tree) members. The schema of the interpreter lives in
-`src/asn1_interp.cpp`.
+The legacy JSON API (`rest_json_enable`) additionally offers a field by
+field interpretation according to the GSMA SGP.32 v1.2 ASN.1 definitions
+at `GET /{facility}/interpret/{resourceId}` (schema in
+`src/asn1_interp.cpp`).

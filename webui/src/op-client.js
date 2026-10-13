@@ -95,8 +95,9 @@ export const OP = (() => {
         };
         grab(0x80, "iccid"); grab(0x81, "serviceProviderName");
         grab(0x82, "profileName"); grab(0x83, "profileClass"); grab(0x84, "profileState");
-        if (TLV.find(entry, 0x85)) profile.fallbackAttribute = true;
-        if (TLV.find(entry, 0x86)) profile.ecallIndication = true;
+        const fallback = TLV.find(entry, 0x85), ecall = TLV.find(entry, 0x86);
+        if (fallback) profile.fallbackAttribute = TLV.bool(fallback);
+        if (ecall) profile.ecallIndication = TLV.bool(ecall);
         device.profiles.push(profile);
       }
     }
@@ -149,7 +150,7 @@ export const OP = (() => {
       ts: TLV.int(TLV.find(node, 0x81)),
       direction: TLV.str(TLV.find(node, 0x82)),
       name: TLV.str(TLV.find(node, 0x83)),
-      der: TLV.hex(TLV.find(node, 0xA7).value),
+      der: TLV.hex(TLV.find(node, 0x87).value),
     };
     const grab = (t, key) => {
       const f = TLV.find(node, t);
@@ -279,10 +280,41 @@ export const OP = (() => {
     throw new Error("unsupported PSMO: " + kind);
   }
 
+  // Package ordering constraints (SGP.32 2.11.1.1.3), the same checks the
+  // eIM applies when it builds the package: an invalid combination would
+  // only fail at delivery.
+  function checkPsmoPackage(list) {
+    let enables = 0, disables = 0;
+    let stateChanged = false, rollbackEnable = false, hasDelete = false;
+    for (const op of list) {
+      const kind = Object.keys(op)[0];
+      if (kind === "enable") {
+        enables++;
+        stateChanged = true;
+        if (op.enable.rollback) rollbackEnable = true;
+      } else if (kind === "disable") {
+        disables++;
+        stateChanged = true;
+      } else if (kind === "delete") {
+        hasDelete = true;
+        stateChanged = true;
+      } else if (kind === "listProfileInfo" && stateChanged) {
+        throw new Error("listProfileInfo after a state-changing PSMO (SGP.32 2.11.1.1.3)");
+      }
+    }
+    if (enables > 1 || disables > 1)
+      throw new Error("more than one enable/disable PSMO in a package (SGP.32 2.11.1.1.3)");
+    if (rollbackEnable && hasDelete)
+      throw new Error("enable with rollback cannot be combined with delete " +
+                      "(the rollback target must not be deleted)");
+  }
+
+  // PEM (the first BEGIN/END block, text around it is ignored) or hex DER.
   function pemOrHexToDer(content) {
     if (content.includes("-----BEGIN")) {
-      const b64 = content.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
-      const bin = atob(b64);
+      const block = content.match(/-----BEGIN[^-]*-----([\s\S]*?)-----END/);
+      if (!block) throw new Error("malformed PEM");
+      const bin = atob(block[1].replace(/\s+/g, ""));
       const out = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
       return out;
@@ -292,27 +324,39 @@ export const OP = (() => {
 
   // Re-tag a DER SEQUENCE (SubjectPublicKeyInfo or Certificate) as the
   // automatic-tag CHOICE alternative [0]/[1] inside eimPublicKeyData /
-  // trustedPublicKeyDataTls. A Certificate starts with a nested SEQUENCE
-  // holding a [0] version - a SubjectPublicKeyInfo starts with an
-  // AlgorithmIdentifier SEQUENCE whose first child is an OID.
+  // trustedPublicKeyDataTls, content bytes verbatim. A SubjectPublicKeyInfo
+  // is SEQUENCE { AlgorithmIdentifier SEQUENCE, BIT STRING }; anything else
+  // is taken as a Certificate.
   function keyDataChoice(der) {
     const node = TLV.parseAll(der);
     if (node.tag !== 0x30) throw new Error("key/certificate DER must be a SEQUENCE");
-    let isCertificate = false;
-    if (node.children && node.children.length === 3 &&
-        node.children[1].tag === 0x30 && node.children[2].tag === 0x03 &&
-        node.children[0].tag === 0x30)
-      isCertificate = true; // Certificate ::= SEQ { tbs SEQ, algo SEQ, sig BITSTR }
-    return { tag: isCertificate ? 0xA1 : 0xA0, children: node.children };
+    const isSpki = node.children && node.children.length === 2 &&
+        node.children[0].tag === 0x30 && node.children[1].tag === 0x03;
+    return { tag: isSpki ? 0xA0 : 0xA1, value: node.value };
   }
 
   const EIM_PROTOCOL_BITS = {
     eimRetrieveHttps: 0, eimRetrieveCoaps: 1, eimInjectHttps: 2,
     eimInjectCoaps: 3, eimProprietary: 4,
   };
-  const EIM_ID_TYPES = { oid: 1, fqdn: 2, proprietary: 3 };
+  const EIM_ID_TYPES = {
+    oid: 1, fqdn: 2, proprietary: 3,
+    eimIdTypeOid: 1, eimIdTypeFqdn: 2, eimIdTypeProprietary: 3,
+  };
+  const EIM_ID_TYPE_FQDN = 2;
 
-  function bitString(bits) { // bits: array of bit indexes
+  // EimIdType from its short/full name or number.
+  function eimIdTypeValue(value) {
+    const number = typeof value === "string" ? EIM_ID_TYPES[value] : value;
+    if (number !== 1 && number !== 2 && number !== 3)
+      throw new Error("unknown eimIdType " + value);
+    return number;
+  }
+
+  // Named BIT STRING content from the set bit numbers (bit 0 = MSB of the
+  // first content octet, trailing zero bits truncated).
+  function bitString(bits) {
+    if (!bits.length) return new Uint8Array([0]);
     const maxBit = Math.max(...bits);
     const bytes = new Uint8Array(1 + (maxBit >> 3) + 1);
     bytes[0] = 7 - (maxBit & 7); // unused bits in the last octet
@@ -320,41 +364,62 @@ export const OP = (() => {
     return bytes;
   }
 
-  // EimConfigurationData SEQUENCE children from the structured form fields.
-  function buildEimConfigChildren(cfg) {
-    if (cfg.eimConfigurationData) // raw DER override
-      return TLV.parseAll(TLV.unhex(cfg.eimConfigurationData)).children;
+  // Field rules for the structured form (SGP.32 2.11.1.1.1 / 2.11.1.1.2 /
+  // 3.4.2), as enforced by the eIM's own builder: an invalid eCO otherwise
+  // burns a counterValue and fails on-card with commandError.
+  function checkEimConfigRules(cfg, isAdd) {
+    if (isAdd && (cfg.eimId === undefined || cfg.counterValue === undefined ||
+                  (cfg.eimPublicKey === undefined && cfg.tlsCertificate === undefined)))
+      throw new Error("addEim requires eimId, counterValue and eimPublicKeyData");
+    const idType = cfg.eimIdType === undefined ? 3 : eimIdTypeValue(cfg.eimIdType);
+    if (idType === EIM_ID_TYPE_FQDN && cfg.eimFqdn !== undefined)
+      throw new Error("eimFqdn SHALL NOT be provided with eimIdType fqdn (redundant with eimId)");
+    if (isAdd && idType !== EIM_ID_TYPE_FQDN && cfg.eimFqdn === undefined)
+      throw new Error("eimFqdn is required when eimIdType is not fqdn");
+    if (!isAdd && cfg.associationToken !== undefined)
+      throw new Error("updateEim SHALL NOT carry an associationToken");
+  }
+
+  // The EimConfigurationData content octets: a raw DER SEQUENCE taken as-is,
+  // or built from the structured form fields.
+  function buildEimConfigValue(cfg, isAdd) {
+    if (cfg.eimConfigurationData !== undefined) {
+      const raw = TLV.parseAll(TLV.unhex(cfg.eimConfigurationData));
+      if (raw.tag !== 0x30) throw new Error("eimConfigurationData must be a DER SEQUENCE");
+      return raw.value;
+    }
+    checkEimConfigRules(cfg, isAdd);
     const children = [TLV.makeStr(0x80, cfg.eimId)];
-    if (cfg.eimFqdn) children.push(TLV.makeStr(0x81, cfg.eimFqdn));
-    if (cfg.eimIdType) children.push(TLV.makeInt(0x82, EIM_ID_TYPES[cfg.eimIdType] || 3));
+    if (cfg.eimFqdn !== undefined) children.push(TLV.makeStr(0x81, cfg.eimFqdn));
+    if (cfg.eimIdType !== undefined) children.push(TLV.makeInt(0x82, eimIdTypeValue(cfg.eimIdType)));
     if (cfg.counterValue !== undefined) children.push(TLV.makeInt(0x83, cfg.counterValue));
     if (cfg.associationToken !== undefined) children.push(TLV.makeInt(0x84, cfg.associationToken));
-    if (cfg.eimPublicKey) {
+    if (cfg.eimPublicKey !== undefined) {
       const choice = keyDataChoice(pemOrHexToDer(cfg.eimPublicKey));
       children.push(TLV.make(0xA5, [choice]));
     }
-    if (cfg.tlsCertificate) {
+    if (cfg.tlsCertificate !== undefined) {
       const choice = keyDataChoice(pemOrHexToDer(cfg.tlsCertificate));
       children.push(TLV.make(0xA6, [choice]));
     }
-    if (cfg.eimSupportedProtocols && cfg.eimSupportedProtocols.length) {
+    if (cfg.eimSupportedProtocols !== undefined) {
       const bits = cfg.eimSupportedProtocols.map(p => {
-        if (EIM_PROTOCOL_BITS[p] === undefined) throw new Error("unknown protocol " + p);
+        if (!Object.hasOwn(EIM_PROTOCOL_BITS, p)) throw new Error("unknown protocol " + p);
         return EIM_PROTOCOL_BITS[p];
       });
       children.push(TLV.prim(0x87, bitString(bits)));
     }
-    if (cfg.euiccCiPKId) children.push(TLV.prim(0x88, TLV.unhex(cfg.euiccCiPKId)));
+    if (cfg.euiccCiPKId !== undefined) children.push(TLV.prim(0x88, TLV.unhex(cfg.euiccCiPKId)));
     if (cfg.indirectProfileDownload) children.push(TLV.prim(0x89, new Uint8Array(0)));
-    return children;
+    return TLV.concat(children.map(TLV.encode));
   }
 
   function buildEco(op) {
     const kind = Object.keys(op)[0];
     const params = op[kind];
     switch (kind) {
-    case "addEim": return TLV.make(0xA8, buildEimConfigChildren(params));
-    case "updateEim": return TLV.make(0xAA, buildEimConfigChildren(params));
+    case "addEim": return TLV.prim(0xA8, buildEimConfigValue(params, true));
+    case "updateEim": return TLV.prim(0xAA, buildEimConfigValue(params, false));
     case "deleteEim": return TLV.make(0xA9, [TLV.makeStr(0x80, params.eimId)]);
     case "listEim": return TLV.make(0xAB, []);
     }
@@ -376,11 +441,17 @@ export const OP = (() => {
     pollingAfterStatusCountAtMncChange: 0xD7,
   };
 
-  function octetInt(tag, value, octets) {
+  // Octet1/Octet2 member holding an unsigned big-endian integer.
+  function octetInt(tag, value, octets, name) {
+    if (!Number.isInteger(value) || value < 0 || value >= 2 ** (8 * octets))
+      throw new Error(name + " must be an integer in 0.." + (2 ** (8 * octets) - 1));
     const bytes = new Uint8Array(octets);
     for (let i = octets - 1; i >= 0; i--) { bytes[i] = value & 0xFF; value >>>= 8; }
     return TLV.prim(tag, bytes);
   }
+
+  // '00': fallback attribute as defined in SGP.32, '01': round robin
+  const FALLBACK_MECHANISMS = { fallbackAttribute: 0, roundRobin: 1 };
 
   function buildPollingConfig(cfg, memberTag) {
     const flags = [];
@@ -388,28 +459,43 @@ export const OP = (() => {
       if (cfg[name] !== undefined) flags.push(TLV.makeBool(tag, cfg[name]));
     const children = [TLV.make(0xF0, flags)];
     for (const [name, tag] of Object.entries(POLLING_COUNTERS))
-      if (cfg[name] !== undefined) children.push(octetInt(tag, cfg[name], 2));
+      if (cfg[name] !== undefined) children.push(octetInt(tag, cfg[name], 2, name));
     return { tag: memberTag, children: children };
   }
 
   function buildResilienceConfig(cfg, memberTag) {
     const children = [];
     if (cfg.fallbackAfterStatusCount !== undefined)
-      children.push(octetInt(0xD8, cfg.fallbackAfterStatusCount, 2));
+      children.push(octetInt(0xD8, cfg.fallbackAfterStatusCount, 2, "fallbackAfterStatusCount"));
     if (cfg.rollbackAfterStatusCount !== undefined)
-      children.push(octetInt(0xD9, cfg.rollbackAfterStatusCount, 2));
+      children.push(octetInt(0xD9, cfg.rollbackAfterStatusCount, 2, "rollbackAfterStatusCount"));
     const behavior = [];
     if (cfg.triggerFallbackUnreachableEim !== undefined)
       behavior.push(TLV.makeBool(0x81, cfg.triggerFallbackUnreachableEim));
     if (cfg.triggerRollbackUnreachableEim !== undefined)
       behavior.push(TLV.makeBool(0x82, cfg.triggerRollbackUnreachableEim));
     if (cfg.fallbackMechanismType !== undefined) {
-      const value = cfg.fallbackMechanismType === "roundRobin" ? 1 : 0;
+      const type = cfg.fallbackMechanismType;
+      const value = typeof type === "string" ? FALLBACK_MECHANISMS[type] : type;
+      if (value !== 0 && value !== 1) throw new Error("unknown fallbackMechanismType " + type);
       behavior.push(TLV.prim(0x83, new Uint8Array([value])));
     }
     if (cfg.ignoreNSEDuringMonitoring !== undefined)
-      behavior.push(octetInt(0x84, cfg.ignoreNSEDuringMonitoring, 1));
+      behavior.push(octetInt(0x84, cfg.ignoreNSEDuringMonitoring, 1, "ignoreNSEDuringMonitoring"));
     if (behavior.length) children.push(TLV.make(0xFA, behavior));
+    if (!children.length) throw new Error("empty resilience configuration");
+    return { tag: memberTag, children: children };
+  }
+
+  // IpaConfigurationData ::= SEQUENCE { connectionRetries [PRIVATE 1]
+  // Octet1, smartRetryDelay [PRIVATE 2] Octet2 } (both OPTIONAL)
+  function buildIpaConfigurationData(data, memberTag) {
+    const children = [];
+    if (data.connectionRetries !== undefined)
+      children.push(octetInt(0xC1, data.connectionRetries, 1, "connectionRetries"));
+    if (data.smartRetryDelay !== undefined)
+      children.push(octetInt(0xC2, data.smartRetryDelay, 2, "smartRetryDelay"));
+    if (!children.length) throw new Error("empty IPA configuration");
     return { tag: memberTag, children: children };
   }
 
@@ -433,7 +519,7 @@ export const OP = (() => {
       case "readSpecificProfileConfig":
         reads.push(TLV.make(0xA5, [iccidNode(params.iccid)])); break;
       case "writeIpaConfig":
-        writes.push(buildProfileConfig(params, 0xA2)); break; // IpaConfigurationData
+        writes.push(buildIpaConfigurationData(params, 0xA2)); break;
       case "writeDefaultProfileConfig":
         writes.push(buildProfileConfig(params, 0xA4)); break;
       case "addOrUpdateSpecificProfileConfig":
@@ -471,8 +557,10 @@ export const OP = (() => {
   // Build the operator createOrder payload DER node from the internal order
   // object the page's forms produce ({psmo: [...]}, {download: {...}}, ...).
   function buildPayload(facility, order) {
-    if (facility === "psmo")
+    if (facility === "psmo") {
+      checkPsmoPackage(order.psmo);
       return TLV.make(0xA0, order.psmo.map(buildPsmo));
+    }
     if (facility === "eco")
       return TLV.make(0xA1, order.eco.map(buildEco));
     if (facility === "edr") {

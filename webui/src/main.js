@@ -11,7 +11,8 @@ import { OP } from "./op-client.js";
  * helpers
  * ================================================================== */
 function escapeHtml(text) {
-  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 function isHex(value) { return /^([0-9A-Fa-f]{2})+$/.test(value); }
 function fmtDate(seconds) {
@@ -63,7 +64,11 @@ function demoUuid() {
 }
 
 async function initDemoStore() {
-  const data = (await import("./demo-data.js")).default ||
+  let data = null;
+  try {
+    data = (await import("./demo-data.js")).default;
+  } catch (e) { /* dataset chunk unavailable: start with an empty fleet */ }
+  data = data ||
       { capturedAt: demoNow(), info: { eimId: "eIM", vsn: "0.0.2", esipaIp: "127.0.0.1",
         esipaPort: 8000, eimConfigurationData: "" }, devices: [], orders: [] };
   demoStore = JSON.parse(JSON.stringify(data));
@@ -188,6 +193,12 @@ function demoApi(url, options) {
     const facility = match[1];
     let body;
     try { body = JSON.parse(options.body); } catch (e) { return demoResponse({ status: "error" }, 400); }
+    // the same payload checks as on the operator channel, so demo mode rejects what the eIM would
+    try {
+      OP.buildPayload(facility, body.order);
+    } catch (e) {
+      return demoResponse({ status: "error", message: String(e.message || e) }, 400);
+    }
     const eid = body.eidValue;
     if (!demoDevice(eid)) {
       demoStore.devices.push({ eidValue: eid, label: "", firstSeen: demoNow(),
@@ -220,7 +231,7 @@ function demoApi(url, options) {
 }
 
 // Route API calls either to the operator ASN.1 channel (every byte on the
-// wire is DER, see js/op-client.js) or to the demo mock.
+// wire is DER, see op-client.js) or to the demo mock.
 async function apiFetch(url, options) {
   if (DEMO)
     return demoApi(url, options);
@@ -234,8 +245,8 @@ async function detectBackend() {
     if (info && info.eimId)
       return; // real backend present
   } catch (e) { /* no backend */ }
-  DEMO = true;
   await initDemoStore();
+  DEMO = true;
   document.getElementById("demoBanner").style.display = "";
 }
 
@@ -427,12 +438,17 @@ function tickItem(label, on) {
          "</div>";
 }
 function valueItem(label, value) {
-  return '<div class="item"><span>' + escapeHtml(label) + '</span><span style="color:var(--text);font-weight:600">' +
+  return '<div class="item"><span>' + escapeHtml(label) + '</span><span style="color:var(--color-ink);font-weight:600">' +
          value + "</span></div>";
 }
 
-async function editLabel(eid, current) {
-  const label = prompt("Custom label for " + eid, current || "");
+async function editLabel(eid) {
+  let current = "";
+  try {
+    const response = await apiFetch("/device/info/" + eid);
+    if (response.ok) current = (await response.json()).label || "";
+  } catch (e) { /* offer an empty label */ }
+  const label = prompt("Custom label for " + eid, current);
   if (label === null) return;
   await apiFetch("/device/label/" + eid, { method: "POST",
       headers: { "Content-Type": "application/json" }, body: JSON.stringify({ label: label }) });
@@ -482,8 +498,7 @@ async function renderDevicePage(eid, silent) {
       info.freeVolatileMemory !== undefined ? info.freeVolatileMemory : dash);
   overall += kvRow("Order Routed To", escapeHtml(device.eimId || eimId));
   overall += kvRow("Custom label", (device.label ? escapeHtml(device.label) : dash) +
-      ' <button class="small" onclick="editLabel(\'' + eid + "', '" +
-      escapeHtml(device.label || "") + '\')">&#9998;</button>');
+      ' <button class="small" onclick="editLabel(\'' + eid + '\')">&#9998;</button>');
   overall += "</table>";
 
   /* ---- Card status ---- */
@@ -625,6 +640,14 @@ function renderCreatePage(eid) {
       '<button onclick="cancelCreate()">Cancel</button>' +
       '<button class="primary" id="createOrderBtn" onclick="createOrder()">Create Order</button>' +
       "</div></div></div>";
+  // #typeFields outlives its re-rendered content, so it carries the listeners
+  const container = document.getElementById("typeFields");
+  container.addEventListener("input", () => { formDirty = true; });
+  container.addEventListener("change", event => {
+    formDirty = true;
+    if (event.target.id === "apV3Poll" || event.target.id === "apV3Fb") apV3Toggle();
+    if (event.target.id === "fEimIdType") syncEimIdType();
+  });
   onOrderTypeChange();
 }
 
@@ -635,13 +658,6 @@ function currentType() {
 function onOrderTypeChange() {
   document.getElementById("typeFields").innerHTML = renderTypeFields(currentType());
   formDirty = false;
-  const container = document.getElementById("typeFields");
-  container.addEventListener("input", () => { formDirty = true; });
-  container.addEventListener("change", () => { formDirty = true; });
-  const pollToggle = document.getElementById("apV3Poll");
-  const fbToggle = document.getElementById("apV3Fb");
-  if (pollToggle) pollToggle.addEventListener("change", apV3Toggle);
-  if (fbToggle) fbToggle.addEventListener("change", apV3Toggle);
   updateFootButtons();
 }
 
@@ -784,24 +800,27 @@ function renderTypeFields(typeKey) {
            formrow("ICCID", '<input type="text" id="fIccid" class="mono" placeholder="ICCID (hex)">', true) +
            "</div>";
   case "registerEim":
-  case "updateEim":
+  case "updateEim": {
+    const isAdd = typeKey === "registerEim";
     return formrow("", '<select id="fEimIdType"><option value="oid">OID</option>' +
                '<option value="fqdn">FQDN</option><option value="proprietary">Proprietary</option>' +
                "</select>") +
            formrow("", '<div class="fieldgrid2">' +
-               '<div><label for="fEimFqdn">eIM FQDN <span style="color:var(--err)">*</span></label>' +
+               '<div id="fEimFqdnBox"><label for="fEimFqdn">eIM FQDN' +
+               (isAdd ? ' <span style="color:var(--color-err)">*</span>' : "") + "</label>" +
                '<input type="text" id="fEimFqdn" placeholder="eIM FQDN"></div>' +
-               '<div><label for="fEimIdVal">eIM ID <span style="color:var(--err)">*</span></label>' +
+               '<div><label for="fEimIdVal">eIM ID <span style="color:var(--color-err)">*</span></label>' +
                '<input type="text" id="fEimIdVal" placeholder="eIM ID"></div></div>') +
            formrow("Security Options", '<div class="fieldgrid2">' +
                '<div><label for="fCounter">Counter Value</label>' +
                '<input type="number" id="fCounter" value="0" min="0"></div>' +
-               '<div style="padding-bottom:7px">' + checkitem("", "", "Association Token", false, "fAssocToken") + "</div>" +
+               '<div style="padding-bottom:7px">' +
+               (isAdd ? checkitem("", "", "Association Token", false, "fAssocToken") : "") + "</div>" +
                '<div><label for="fEuiccCiPKId">EUICC CI PKId</label>' +
                '<input type="text" id="fEuiccCiPKId" class="mono" placeholder="EUICC CI PKId"></div>' +
                '<div style="padding-bottom:7px">' + checkitem("", "", "Indirect Profile Download", false, "fIndirect") + "</div>" +
                "</div>") +
-           formrow("eIM Public Key", dropzone("fPubKey")) +
+           formrow("eIM Public Key", dropzone("fPubKey"), isAdd) +
            formrow("TLS Certificate", dropzone("fTlsCert")) +
            formrow("eIM Supported Protocols", '<div class="formchecks">' +
                checkitem("eimProto", "eimInjectCoaps", "EIM_INJECT_COAPS") +
@@ -816,6 +835,7 @@ function renderTypeFields(typeKey) {
                'placeholder="hex DER encoded EimConfigurationData (optional)">' +
                '<button class="small" style="margin-top:6px" onclick="useOwnEimConfig(\'fEimCfg\')">' +
                "use this eIM&#39;s configuration</button>");
+  }
   case "deleteEim":
     return formrow("eimId", '<input type="text" id="fEimId" placeholder="eimId to delete">', true);
   case "listEim":
@@ -878,6 +898,12 @@ function renderTypeFields(typeKey) {
 
 // Show/hide the Polling Parameters and Fallback Settings sections of the
 // "Update Applet V3 Configuration" form.
+// An eIM identified by its FQDN carries no separate eimFqdn (SGP.32 2.11.1.1.1).
+function syncEimIdType() {
+  const box = document.getElementById("fEimFqdnBox");
+  if (box) box.style.display = fieldValue("fEimIdType") === "fqdn" ? "none" : "";
+}
+
 function apV3Toggle() {
   const pollBox = document.getElementById("apV3PollBox");
   const fbBox = document.getElementById("apV3FbBox");
@@ -993,17 +1019,22 @@ function collectCurrent() {
       return { summary: ORDER_TYPES[typeKey].label,
                op: { [kind]: { eimConfigurationData: rawCfg } } };
     }
+    const isAdd = kind === "addEim";
     const eimIdValue = fieldValue("fEimIdVal");
     if (!eimIdValue) throw "eIM ID is required";
-    const fqdn = fieldValue("fEimFqdn");
-    if (!fqdn) throw "eIM FQDN is required";
+    const idType = fieldValue("fEimIdType");
+    const fqdn = idType === "fqdn" ? "" : fieldValue("fEimFqdn");
+    if (isAdd && idType !== "fqdn" && !fqdn) throw "eIM FQDN is required";
     const protocols = checkedValues("eimProto");
     if (protocols.length === 0) throw "select at least one eIM Supported Protocol";
-    const cfg = { eimId: eimIdValue, eimFqdn: fqdn, eimIdType: fieldValue("fEimIdType"),
+    if (isAdd && !uploadedFiles.fPubKey && !uploadedFiles.fTlsCert)
+      throw "eIM Public Key (or TLS Certificate) is required";
+    const cfg = { eimId: eimIdValue, eimIdType: idType,
                   counterValue: parseInt(fieldValue("fCounter") || "0", 10),
                   eimSupportedProtocols: protocols };
+    if (fqdn) cfg.eimFqdn = fqdn;
     // -1 instructs the eUICC to calculate an association token
-    if (isChecked("fAssocToken")) cfg.associationToken = -1;
+    if (isAdd && isChecked("fAssocToken")) cfg.associationToken = -1;
     const pkid = fieldValue("fEuiccCiPKId");
     if (pkid) {
       if (!isHex(pkid)) throw "EUICC CI PKId must be a hex string";
@@ -1125,10 +1156,8 @@ function addOrderToQueue() {
     const entry = collectCurrent();
     entry.typeKey = currentType();
     orderQueue.push(entry);
-    formDirty = false;
-    document.getElementById("typeFields").innerHTML = renderTypeFields(currentType());
+    onOrderTypeChange();
     showCreateMsg("ok", "✓ operation added — configure the next one or press Create Order");
-    updateFootButtons();
   } catch (error) {
     showCreateMsg("err", "✗ " + error);
   }

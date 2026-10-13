@@ -11,7 +11,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test tests/webui/tlv.test.js tests/webui/golden-vectors.test.js tests/webui/op-payload.test.js tests/webui/op-client.test.js"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",

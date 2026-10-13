@@ -74,11 +74,13 @@ export const TLV = (() => {
     if (offset >= data.length) throw new Error("truncated TLV (tag)");
     let tag = data[offset];
     const constructed = (data[offset] & 0x20) !== 0;
-    if ((data[offset] & 0x1F) === 0x1F) { // multi-byte tag
+    if ((data[offset] & 0x1F) === 0x1F) { // multi-byte tag, at most 4 octets
+      let tagLength = 1;
       do {
         offset++;
         if (offset >= data.length) throw new Error("truncated TLV (tag)");
-        tag = (tag << 8) | data[offset];
+        if (++tagLength > 4) throw new Error("TLV tag too long");
+        tag = tag * 256 + data[offset]; // not "<< 8": 4-octet tags exceed int32
       } while (data[offset] & 0x80);
     }
     offset++;

@@ -6,9 +6,9 @@
  * Uint8Array. A node is { tag, value } (primitive) or { tag, children }
  * (constructed); parse() fills both where possible.
  */
-"use strict";
 
-const TLV = (() => {
+
+export const TLV = (() => {
 
   function unhex(hex) {
     const clean = hex.replace(/\s+/g, "");

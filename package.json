@@ -1,11 +1,21 @@
 {
-  "name": "onomondo-eim-webui-preview",
+  "name": "onomondo-eim-webui",
   "version": "0.0.2",
   "private": true,
-  "description": "Standalone preview of the onomondo-eim web UI (demo mode, no C++ backend required). The actual eIM is a C++ application built with CMake, see doc/build.md.",
+  "description": "Web UI of onomondo-eim (Vite + Tailwind CSS). The eIM itself is a C++ application built with CMake, see doc/build.md; it serves the built UI (webui/dist) at /ui/.",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
   "scripts": {
-    "dev": "node webui/serve.js",
-    "start": "node webui/serve.js",
-    "preview": "node webui/serve.js"
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.3",
+    "tailwindcss": "^4.3.3",
+    "vite": "^8.3.4"
   }
 }

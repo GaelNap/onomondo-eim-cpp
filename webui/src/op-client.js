@@ -9,10 +9,10 @@
  * existing page code: same paths, same response shapes - but every byte on
  * the wire is ASN.1.
  */
-"use strict";
 
-const OP = (() => {
+import { TLV } from "./tlv.js";
 
+export const OP = (() => {
   const CONTENT_TYPE = "application/x-onomondo-eimop-asn1";
 
   /* ---- request tags (EimOperatorRequest/Response alternatives) ---- */

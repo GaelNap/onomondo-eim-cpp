@@ -325,14 +325,26 @@ void setup_ui_routes(httplib::Server &server)
 {
     const std::string webui_path = config().webui_path;
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(webui_path + "/index.html", ec))
-        LOG_NOTICE("REST: web UI not found (", webui_path, "/index.html is missing) - build it "
-                   "with 'npm ci && npm run build', see doc/webui.md");
+    const bool has_index = std::filesystem::is_regular_file(webui_path + "/index.html", ec);
+    // The UI sources (webui/) also have an index.html, but it loads /src/main.js,
+    // which only the Vite dev server can provide; a build always has assets/.
+    const bool has_assets = std::filesystem::is_directory(webui_path + "/assets", ec);
+    std::string missing;
+    if (!has_index)
+        missing = webui_path + "/index.html does not exist";
+    else if (!has_assets)
+        missing = webui_path + " has no assets/ directory - it looks like the UI sources "
+                               "(webui/), not their build (webui/dist)";
 
-    // The mount points are tried in order: the content-hashed assets first.
-    server.set_mount_point(UI_MOUNT + "assets/", webui_path + "/assets",
-                           {{"Cache-Control", UI_CACHE_ASSETS}});
-    server.set_mount_point(UI_MOUNT, webui_path, {{"Cache-Control", UI_CACHE_PAGE}});
+    if (missing.empty()) {
+        // The mount points are tried in order: the content-hashed assets first.
+        server.set_mount_point(UI_MOUNT + "assets/", webui_path + "/assets",
+                               {{"Cache-Control", UI_CACHE_ASSETS}});
+        server.set_mount_point(UI_MOUNT, webui_path, {{"Cache-Control", UI_CACHE_PAGE}});
+    } else {
+        LOG_NOTICE("REST: web UI not served: ", missing, " - build it with 'npm ci && npm run "
+                   "build' and point webui_path at webui/dist, see doc/webui.md");
+    }
 
     server.set_pre_routing_handler(
         [webui_path](const httplib::Request &req, httplib::Response &res) {
@@ -345,18 +357,19 @@ void setup_ui_routes(httplib::Server &server)
     server.Get("/ui", [](const httplib::Request &, httplib::Response &res) {
         res.set_redirect(UI_MOUNT, httplib::StatusCode::MovedPermanently_301);
     });
-    // Only reached when the mount point has no index.html to serve.
-    server.Get(UI_MOUNT, [webui_path](const httplib::Request &, httplib::Response &res) {
+    // Only reached when no build is mounted.
+    server.Get(UI_MOUNT, [missing](const httplib::Request &, httplib::Response &res) {
         res.status = 404;
-        res.set_content("onomondo-eim: the web UI is not built (" + webui_path +
-                            "/index.html does not exist).\n\n"
+        res.set_content("onomondo-eim: the web UI is not built (" + missing +
+                            ").\n\n"
                             "Build it in the onomondo-eim source tree (needs Node.js and npm, "
                             "see doc/webui.md):\n\n"
                             "    npm ci && npm run build\n\n"
                             "or through CMake:\n\n"
                             "    cmake --build build --target webui\n\n"
                             "then restart the eIM. The webui_path configuration parameter "
-                            "selects the directory that is served.\n",
+                            "selects the directory that is served (the build output, "
+                            "webui/dist).\n",
                         "text/plain");
     });
 }

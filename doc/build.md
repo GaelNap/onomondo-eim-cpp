@@ -123,7 +123,8 @@ simplify the creation of protocol traces.
 * `db_path`: Configure the location of the SQLite database file.
 * `webui_path`: Configure the directory that contains the built web UI (`index.html` and `assets/`, the output of
 `npm run build`), served at `/ui/` on the REST port. The default is `webui/dist` (relative to the working directory
-of the eIM). See [webui.md](webui.md).
+of the eIM). Configurations from before the Vite build that set it to `webui` (the sources) must be changed to
+`webui/dist`. See [webui.md](webui.md).
 * `log_level`: Configure the log level (`debug`, `info`, `notice` or `error`). The default setting is `notice`. For
 lab testing, the log level may be set to `info` for moderate verbosity and `debug` for increased verbosity (includes
 all message contents).

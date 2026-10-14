@@ -386,6 +386,8 @@ export const OP = (() => {
     if (cfg.eimConfigurationData !== undefined) {
       const raw = TLV.parseAll(TLV.unhex(cfg.eimConfigurationData));
       if (raw.tag !== 0x30) throw new Error("eimConfigurationData must be a DER SEQUENCE");
+      if (!isAdd && TLV.find(raw, 0x84))
+        throw new Error("updateEim SHALL NOT carry an associationToken");
       return raw.value;
     }
     checkEimConfigRules(cfg, isAdd);

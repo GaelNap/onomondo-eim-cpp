@@ -270,7 +270,11 @@ async function loadInfo() {
  * router
  * ================================================================== */
 let refreshTimer = null;
+// Bumped on every navigation: a page render that awaited the eIM drops its
+// result when the user has moved on meanwhile.
+let routeGeneration = 0;
 function route() {
+  routeGeneration++;
   if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
   const hash = location.hash || "#/";
   const deviceMatch = hash.match(/^#\/device\/([0-9A-Fa-f]+)/);
@@ -346,11 +350,13 @@ function refreshTracePage() {
 }
 
 async function renderTracePage(resourceId, silent) {
+  const generation = routeGeneration;
   traceOrderFilter = resourceId;
   let entries = [];
   try {
     entries = await OP.getTrace(resourceId || null, null, 0);
   } catch (e) { if (silent) return; }
+  if (generation !== routeGeneration) return;
   entries.reverse(); // newest first
   const dirBadge = d =>
       d === "esipaRx" ? '<span class="badge work">IPA &#8594; eIM</span>' :
@@ -399,10 +405,12 @@ async function renderTracePage(resourceId, silent) {
  * devices list (home)
  * ================================================================== */
 async function renderDevicesPage(silent) {
+  const generation = routeGeneration;
   let devices = [];
   try {
     devices = (await (await apiFetch("/device/list")).json()).devices || [];
   } catch (e) { if (silent) return; }
+  if (generation !== routeGeneration) return;
   let rows = "";
   for (const device of devices) {
     const profiles = (device.profiles || []).length;
@@ -442,13 +450,12 @@ function valueItem(label, value) {
          value + "</span></div>";
 }
 
+// Labels of the rendered device pages; the edit prompt starts from them
+// (free text never goes into the inline handler code).
+const deviceLabels = new Map();
+
 async function editLabel(eid) {
-  let current = "";
-  try {
-    const response = await apiFetch("/device/info/" + eid);
-    if (response.ok) current = (await response.json()).label || "";
-  } catch (e) { /* offer an empty label */ }
-  const label = prompt("Custom label for " + eid, current);
+  const label = prompt("Custom label for " + eid, deviceLabels.get(eid) || "");
   if (label === null) return;
   await apiFetch("/device/label/" + eid, { method: "POST",
       headers: { "Content-Type": "application/json" }, body: JSON.stringify({ label: label }) });
@@ -456,11 +463,13 @@ async function editLabel(eid) {
 }
 
 async function renderDevicePage(eid, silent) {
+  const generation = routeGeneration;
   let device = null;
   try {
     const response = await apiFetch("/device/info/" + eid);
     if (response.ok) device = await response.json();
   } catch (e) { if (silent) return; }
+  if (generation !== routeGeneration) return;
 
   const crumbs = '<div class="crumbs">&#127968; <a href="#/">Devices</a> &nbsp;&#8250;&nbsp; EID: ' +
                  eid + "</div>";
@@ -478,6 +487,7 @@ async function renderDevicePage(eid, silent) {
     return;
   }
 
+  deviceLabels.set(eid, device.label || "");
   const info = device.info || {};
   const euicc = device.euicc || {};
 
@@ -602,11 +612,13 @@ const ORDER_TYPES = {
 let createEid = null;      // EID the order is created for (from the route)
 let orderQueue = [];       // batched operations: {typeKey, summary, op}
 let formDirty = false;
+let queuedFormType = null; // order type the form showed when the last operation was queued
 
 function renderCreatePage(eid) {
   createEid = eid;
   orderQueue = [];
   formDirty = false;
+  queuedFormType = null;
 
   // grouped order type drop down
   const groups = {};
@@ -833,8 +845,11 @@ function renderTypeFields(typeKey) {
                'EimConfigurationData below (overrides the fields above)</span>' +
                '<input type="text" id="fEimCfg" class="mono" ' +
                'placeholder="hex DER encoded EimConfigurationData (optional)">' +
-               '<button class="small" style="margin-top:6px" onclick="useOwnEimConfig(\'fEimCfg\')">' +
-               "use this eIM&#39;s configuration</button>");
+               // this eIM's configuration carries an associationToken, which
+               // only an addEim may (SGP.32 3.4.2)
+               (isAdd ? '<button class="small" style="margin-top:6px" ' +
+                        'onclick="useOwnEimConfig(\'fEimCfg\')">' +
+                        "use this eIM&#39;s configuration</button>" : ""));
   }
   case "deleteEim":
     return formrow("eimId", '<input type="text" id="fEimId" placeholder="eimId to delete">', true);
@@ -896,13 +911,14 @@ function renderTypeFields(typeKey) {
   return "";
 }
 
-// Show/hide the Polling Parameters and Fallback Settings sections of the
-// "Update Applet V3 Configuration" form.
 // An eIM identified by its FQDN carries no separate eimFqdn (SGP.32 2.11.1.1.1).
 function syncEimIdType() {
   const box = document.getElementById("fEimFqdnBox");
   if (box) box.style.display = fieldValue("fEimIdType") === "fqdn" ? "none" : "";
 }
+
+// Show/hide the Polling Parameters and Fallback Settings sections of the
+// "Update Applet V3 Configuration" form.
 
 function apV3Toggle() {
   const pollBox = document.getElementById("apV3PollBox");
@@ -1157,6 +1173,7 @@ function addOrderToQueue() {
     entry.typeKey = currentType();
     orderQueue.push(entry);
     onOrderTypeChange();
+    queuedFormType = currentType();
     showCreateMsg("ok", "✓ operation added — configure the next one or press Create Order");
   } catch (error) {
     showCreateMsg("err", "✗ " + error);
@@ -1172,11 +1189,18 @@ async function createOrder() {
     const eid = createEid || fieldValue("createEidInput");
     if (!/^[0-9A-Fa-f]{32}$/.test(eid)) throw "EID must be exactly 32 hex digits";
 
-    // include the currently configured operation (unless the form is
-    // untouched and there are already queued operations)
+    // include the currently configured operation, unless the form still shows
+    // the untouched type of the last queued operation
     let entries = orderQueue.slice();
-    if (entries.length === 0 || formDirty) {
-      const entry = collectCurrent();
+    if (entries.length === 0 || formDirty || currentType() !== queuedFormType) {
+      let entry;
+      try {
+        entry = collectCurrent();
+      } catch (error) {
+        if (entries.length === 0 || formDirty) throw error;
+        throw error + " (or select " + ORDER_TYPES[queuedFormType].label +
+              " again to send only the queued operations)";
+      }
       entry.typeKey = currentType();
       if (entries.length > 0 &&
           ORDER_TYPES[entries[0].typeKey].facility !== ORDER_TYPES[entry.typeKey].facility)
@@ -1215,7 +1239,10 @@ async function createOrder() {
     showCreateMsg("ok", "✓ order created (resourceId " + (match ? match[1] : "?") +
                         ") — pending until the eSIM fetches it");
     orderQueue = [];
-    setTimeout(() => { location.hash = "#/orders/" + eid.toUpperCase(); }, 600);
+    const createdFrom = location.hash;
+    setTimeout(() => {
+      if (location.hash === createdFrom) location.hash = "#/orders/" + eid.toUpperCase();
+    }, 600);
   } catch (error) {
     showCreateMsg("err", "✗ " + error);
   }

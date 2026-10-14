@@ -240,6 +240,9 @@ describe("eco: EuiccPackage ecoList", () => {
     ["updateEim with an associationToken", { eco: [{ updateEim: {
       eimId: "x", eimFqdn: "f", counterValue: 1, associationToken: 5 } }] },
      /updateEim SHALL NOT carry an associationToken/],
+    ["updateEim from a raw EimConfigurationData with an associationToken",
+     { eco: [{ updateEim: { eimConfigurationData: "3009800178830101" + "8401FF" } }] },
+     /updateEim SHALL NOT carry an associationToken/],
     ["an unknown eimIdType", { eco: [{ addEim: {
       eimId: "x", eimFqdn: "f", eimIdType: "bad", counterValue: 1, eimPublicKey: SPKI } }] },
      /unknown eimIdType bad/],

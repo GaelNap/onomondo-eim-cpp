@@ -38,12 +38,27 @@ node_version_ok() {
         { [ "$major" -eq 20 ] && [ "$minor" -ge 19 ]; }
 }
 
-if command -v node > /dev/null && command -v npm > /dev/null && node_version_ok; then
+stale_ui_warning() {
+    echo "warning: serving the existing webui/dist, which may be older than its sources." >&2
+}
+
+build_ui() {
     if [ ! -f node_modules/.package-lock.json ] ||
         [ package-lock.json -nt node_modules/.package-lock.json ]; then
-        npm ci
+        npm ci || return
     fi
     npm run build
+}
+
+if command -v node > /dev/null && command -v npm > /dev/null && node_version_ok; then
+    if ! build_ui; then
+        if [ ! -f webui/dist/index.html ]; then
+            echo "error: building the web UI failed (see above)." >&2
+            exit 1
+        fi
+        echo "warning: building the web UI failed (see above)." >&2
+        stale_ui_warning
+    fi
 elif [ ! -f webui/dist/index.html ]; then
     if ! command -v node > /dev/null || ! command -v npm > /dev/null; then
         echo "error: the web UI is not built and node/npm are not installed." >&2
@@ -55,8 +70,8 @@ elif [ ! -f webui/dist/index.html ]; then
     fi
     exit 1
 else
-    echo "warning: cannot rebuild the web UI (needs Node.js ^20.19.0 or >= 22.12.0 with npm);" >&2
-    echo "serving the existing webui/dist, which may be older than its sources." >&2
+    echo "warning: cannot rebuild the web UI (needs Node.js ^20.19.0 or >= 22.12.0 with npm)." >&2
+    stale_ui_warning
 fi
 
 REST_PORT=$(sed -n 's/.*"rest_port"[^0-9]*\([0-9]*\).*/\1/p' "$CONFIG")

@@ -55,11 +55,20 @@ const CREATE_ERROR_CAPTURED =
     "A2398137636F6E6669726D6174696F6E2D636F64652D70726F74656374656420" +
     "646F776E6C6F61647320617265206E6F7420737570706F72746564";
 
+// Swap fetch for the rest of the test. A plain property swap rather than
+// t.mock.method: fetch is an accessor property on some Node.js versions.
+const REAL_FETCH = Object.getOwnPropertyDescriptor(globalThis, "fetch");
+function replaceFetch(t, impl) {
+  Object.defineProperty(globalThis, "fetch",
+                        { value: impl, writable: true, configurable: true, enumerable: true });
+  t.after(() => Object.defineProperty(globalThis, "fetch", REAL_FETCH));
+}
+
 // Replace fetch for the duration of one test. `answer` maps the request
 // DER (hex) to the response: a hex string, or {status, hex}.
 function mockOperator(t, answer) {
   const requests = [];
-  t.mock.method(globalThis, "fetch", async (url, options) => {
+  replaceFetch(t, async (url, options) => {
     const hex = TLV.hex(options.body);
     requests.push({ url, method: options.method, contentType: options.headers["Content-Type"],
                     body: options.body, hex });
@@ -107,13 +116,12 @@ describe("transport", () => {
   it("rejects malformed response DER", async t => {
     mockOperator(t, "A005");
     await assert.rejects(OP.listDevices(), /truncated TLV/);
-    t.mock.restoreAll();
     mockOperator(t, "A400A400");
     await assert.rejects(OP.listDevices(), /trailing bytes after TLV/);
   });
 
   it("passes network errors on", async t => {
-    t.mock.method(globalThis, "fetch", async () => { throw new TypeError("fetch failed"); });
+    replaceFetch(t, async () => { throw new TypeError("fetch failed"); });
     await assert.rejects(OP.info(), /fetch failed/);
   });
 });
@@ -445,7 +453,7 @@ describe("REST-surface adapter", () => {
     assert.deepEqual(await call("/device/list"), { ok: false, status: 400, url: "",
       body: { status: "error", message: "operator endpoint answered HTTP 502" } });
     t.mock.restoreAll();
-    t.mock.method(globalThis, "fetch", async () => { throw new TypeError("fetch failed"); });
+    replaceFetch(t, async () => { throw new TypeError("fetch failed"); });
     assert.deepEqual((await call("/")).body, { status: "error", message: "fetch failed" });
   });
 });

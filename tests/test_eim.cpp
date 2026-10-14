@@ -1053,6 +1053,29 @@ static void test_webui_missing(const std::string &webui_path)
     });
 }
 
+// webui_path pointing at the UI sources (index.html without assets/) is not
+// served: that page needs the Vite dev server and would stay blank.
+static void test_webui_sources(const std::filesystem::path &webui_root)
+{
+    std::filesystem::path sources = webui_root / "sources";
+    std::filesystem::create_directories(sources);
+    write_file(sources / "index.html", "<script type=\"module\" src=\"/src/main.js\"></script>\n");
+    Config misconfigured = config();
+    misconfigured.webui_path = sources.string();
+    with_rest_server(misconfigured, [](int port) {
+        httplib::Client client("127.0.0.1", port);
+        httplib::Result res = client.Get("/ui/");
+        CHECK(res && res->status == 404);
+        if (res) {
+            CHECK_EQ(res->get_header_value("Content-Type"), "text/plain");
+            CHECK(res->body.find("webui/dist") != std::string::npos);
+            CHECK(res->body.find("/src/main.js") == std::string::npos);
+        }
+        res = client.Get("/ui/index.html");
+        CHECK(res && res->status == 404);
+    });
+}
+
 // The web UI stays served with the legacy JSON API off (the shipped default).
 static void test_webui_json_disabled()
 {
@@ -1103,6 +1126,7 @@ int main()
     test_webui(rest_port);
     test_webui_missing((webui_root / "missing").string());
     test_webui_json_disabled();
+    test_webui_sources(webui_root);
 
     esipa_server.stop();
     rest_server.stop();

@@ -49,9 +49,10 @@ Node.js ^20.19.0 or >= 22.12.0 with npm:
 ```
 
 The build output (`webui/dist`, configuration parameter `webui_path`) is served by the eIM at `/ui/`;
-`cmake --build build --target webui` runs the same two steps. `contrib/run_demo.sh` builds the UI when
-`webui/dist` is missing, starts the eIM and opens the UI as a desktop app window (Chromium `--app` mode) or in the
-default browser.
+`cmake --build build --target webui` runs the same two steps. `contrib/run_demo.sh` brings the eIM build and the
+UI build up to date (an incremental CMake build; `npm ci` when needed and `npm run build` when a suitable Node.js is
+available, otherwise an existing `webui/dist` is served with a warning), starts the eIM and opens the UI as a
+desktop app window (Chromium `--app` mode) or in the default browser.
 
 For UI development, `npm run dev` starts the Vite dev server (`http://localhost:5173/`, reloads on every source
 change) and forwards the operator channel (`/op`) to the eIM at `EIM_URL` (default `http://127.0.0.1:8080`).

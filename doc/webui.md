@@ -18,9 +18,12 @@ device activity and the **Protocol** page (a timeline of every ESipa/ES9+
 message, expandable to the raw DER and its ASN.1 tree) update the moment
 the eSIM talks to the eIM - no manual refresh needed.
 
-`contrib/run_demo.sh` builds the eIM and the UI when they are missing,
-starts the eIM and opens the UI as a desktop app window (Chromium `--app`
-mode when available, browser tab otherwise).
+`contrib/run_demo.sh` brings the eIM build and the UI build up to date (an
+incremental CMake build; `npm ci` when needed and `npm run build` when a
+suitable Node.js is available - without one, or when the build fails, an
+existing `webui/dist` is served with a warning), starts the eIM and opens
+the UI as a desktop app window (Chromium `--app` mode when available,
+browser tab otherwise).
 
 ### Sources and toolchain
 
@@ -75,7 +78,9 @@ below `/ui/`, whether or not the legacy JSON API is enabled
   with `Cache-Control: public, max-age=31536000, immutable`.
 * Only files inside `webui_path` are served; paths leading outside of it,
   directories and missing files are answered with 404.
-* When `index.html` is missing, the eIM logs a notice at startup and `/ui/`
+* When `index.html` or the `assets/` directory is missing - for example
+  when `webui_path` still points at the UI sources (`webui`, the default
+  before the Vite build) - the eIM logs a notice at startup and `/ui/`
   answers with a plain text explanation of how to build the UI.
 
 The eIM looks for `webui_path` when it starts: restart it after building
@@ -213,9 +218,18 @@ individual fields: the eIM ID type (OID/FQDN/Proprietary), `eIM FQDN` and
 `eIM ID`, the security options (counter value, association token request,
 EUICC CI PKId, indirect profile download), the `eIM Public Key` and
 `TLS Certificate` file drop zones (PEM or DER files, max 1MB) and the
-`eIM Supported Protocols` check boxes. Alternatively a complete hex DER
-`EimConfigurationData` can be pasted (a helper button fills in the
-configuration of this eIM instance).
+`eIM Supported Protocols` check boxes. The form follows the field rules of
+SGP.32 (2.11.1.1, 3.4.2), the same ones the eIM applies:
+
+* with eIM ID type FQDN the eIM ID is the FQDN, so the `eIM FQDN` field is
+  hidden and not sent; Register eIM requires it for the other types,
+* Register eIM needs the `eIM Public Key` (or a `TLS Certificate`),
+* the association token request is offered for Register eIM only.
+
+Alternatively a complete hex DER `EimConfigurationData` can be pasted. It
+is sent as it is, except that an Update eIM carrying an associationToken
+is refused. On the Register eIM form a helper button fills in the
+configuration of this eIM instance.
 
 The **applet management** orders `Read Applet Parameters` and
 `Update Applet Parameters` operate on the eIM-local eUICC parameters (the
